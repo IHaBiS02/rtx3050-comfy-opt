@@ -66,30 +66,54 @@ def _btrfs_nvme_fast_check(real_path: str) -> bool | None:
 
 def install() -> bool:
     global _INSTALLED
-    if _INSTALLED or platform.system() != "Linux":
-        return _INSTALLED
+    if _INSTALLED:
+        return True
+
+    import comfy.model_management as mm
+    from . import config
+
+    # Cap pinned host memory budget (default 6.0 GiB on 30 GiB RAM) so medium models (SDXL 4.9GB,
+    # MOSS DiT 5.1GB) retain full 6.28 GB/s Pinned DMA while preventing giant models (Krea2 28GB)
+    # from locking 20+ GiB RAM and starving OS page cache / desktop apps.
+    if config.MAX_PINNED_GB >= 0 and mm.MAX_PINNED_MEMORY > 0:
+        cap_bytes = int(config.MAX_PINNED_GB * (1024 ** 3))
+        if mm.MAX_PINNED_MEMORY > cap_bytes:
+            prev_mb = int(mm.MAX_PINNED_MEMORY // (1024 * 1024))
+            mm.MAX_PINNED_MEMORY = cap_bytes
+            logger.info(
+                "[rtx3050_comfy_opt] Capped MAX_PINNED_MEMORY: %d MiB -> %d MiB.",
+                prev_mb, int(cap_bytes // (1024 * 1024)),
+            )
+
+    if platform.system() != "Linux":
+        _INSTALLED = True
+        return True
 
     import comfy.storage as cs
 
     orig_fast_storage = cs.fast_storage
+    fast_disk_min_bytes = int(config.FAST_DISK_MIN_GB * 1_000_000_000)
 
     def patched_fast_storage(path):
         res = orig_fast_storage(path)
         if res is not None:
             return res
-        # Empirical RTX 3050 (30GB RAM) A/B finding:
-        # Enabling fast_disk while 15GB pinned memory is active starves Linux page cache
-        # and slows Krea2 from 88.4s -> 114.5s. Only auto-enable btrfs NVMe fast_disk
-        # when pinned memory is disabled (where it achieves 109.7s cold / 87.3s warm with
-        # -96% major page faults and -14GB RSS) or when explicitly forced via env var.
-        import comfy.model_management as mm
-        from . import config
-
-        if not mm.DISABLE_PINNED_MEMORY and not config.FORCE_STORAGE_FAST_DISK:
-            return None
         try:
             real_path = os.path.realpath(path)
         except OSError:
+            return None
+        # Auto-enable btrfs/container NVMe fast_disk when:
+        #   - pinned memory is disabled, OR explicitly forced, OR
+        #   - file size >= FAST_DISK_MIN_GB (default 7.2 GB: Qwen3.5-9B, MOSS BF16, Krea2)
+        #     under capped pinned memory (leaving <= 7.1 GB SDXL checkpoints on fast Pinned DMA).
+        allow_fast = mm.DISABLE_PINNED_MEMORY or config.FORCE_STORAGE_FAST_DISK
+        if not allow_fast and mm.MAX_PINNED_MEMORY <= int(8 * (1024 ** 3)):
+            try:
+                if os.path.getsize(real_path) >= fast_disk_min_bytes:
+                    allow_fast = True
+            except OSError:
+                pass
+        if not allow_fast:
             return None
         resolved = _btrfs_nvme_fast_check(real_path)
         if resolved is not None:
@@ -98,5 +122,8 @@ def install() -> bool:
 
     cs.fast_storage = patched_fast_storage
     _INSTALLED = True
-    logger.info("[rtx3050_comfy_opt] Installed btrfs/container NVMe fast_disk detection patch.")
+    logger.info(
+        "[rtx3050_comfy_opt] Installed btrfs/container NVMe fast_disk patch (min_gb=%.1f, max_pinned_gb=%.1f).",
+        config.FAST_DISK_MIN_GB, config.MAX_PINNED_GB,
+    )
     return True

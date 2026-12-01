@@ -10,6 +10,7 @@ Optimizations applied transparently without modifying ComfyUI source files:
   6. Zero-overhead `.view()`/`.transpose()` replacing `einops.rearrange` in hot loops.
 """
 
+from collections import OrderedDict
 import logging
 import torch
 import torch.nn as nn
@@ -19,6 +20,24 @@ from . import config
 
 logger = logging.getLogger("rtx3050_comfy_opt")
 _INSTALLED = False
+
+_MAX_CROSS_KV_ENTRIES = 2
+_MAX_CROSS_CTX_BYTES = 4 * 1024 * 1024
+
+
+def _cross_kv_weight_signature(attn_mod) -> tuple:
+    sig = []
+    for mod in (attn_mod.k_proj, attn_mod.v_proj, attn_mod.k_norm, attn_mod.v_norm):
+        for p in mod.parameters(recurse=False):
+            ver = 0 if p.is_inference() else p._version
+            sig.append((id(p), ver))
+        wf = getattr(mod, "weight_function", None)
+        bf = getattr(mod, "bias_function", None)
+        if wf:
+            sig.append(("wf", id(mod), tuple(id(f) for f in wf)))
+        if bf:
+            sig.append(("bf", id(mod), tuple(id(f) for f in bf)))
+    return tuple(sig)
 
 
 def install() -> bool:
@@ -78,6 +97,49 @@ def install() -> bool:
                 k_input = out.get("k", k_input)
                 v_input = out.get("v", v_input)
                 rope_emb = out.get("pe", rope_emb)
+
+        if (
+            not self.is_selfattn
+            and not has_patch
+            and config.ANIMA_CACHE_CROSS_KV
+            and not comfy.model_management.in_training
+            and k_input.is_cuda
+            and (k_input.numel() * k_input.element_size() <= _MAX_CROSS_CTX_BYTES)
+        ):
+            q = self.q_proj(q_input)
+            q = self.q_norm(q.view(*q.shape[:-1], self.n_heads, self.head_dim))
+
+            wsig = _cross_kv_weight_signature(self)
+            cache = getattr(self, "_rtx3050_kv_cache", None)
+            cached_wsig = getattr(self, "_rtx3050_kv_wsig", None)
+            if cache is None or cached_wsig != wsig:
+                cache = OrderedDict()
+                self._rtx3050_kv_cache = cache
+                self._rtx3050_kv_wsig = wsig
+
+            k = v = None
+            for idx, (c_ctx, c_k, c_v) in list(cache.items()):
+                if (
+                    c_ctx.shape == k_input.shape
+                    and c_ctx.dtype == k_input.dtype
+                    and c_ctx.device == k_input.device
+                    and torch.equal(c_ctx, k_input)
+                ):
+                    cache.move_to_end(idx)
+                    k, v = c_k, c_v
+                    break
+
+            if k is None:
+                k = self.k_proj(k_input)
+                v = self.v_proj(v_input)
+                k = self.k_norm(k.view(*k.shape[:-1], self.n_heads, self.head_dim))
+                v = self.v_norm(v.view(*v.shape[:-1], self.n_heads, self.head_dim))
+                seq = getattr(self, "_rtx3050_kv_seq", 0) + 1
+                self._rtx3050_kv_seq = seq
+                cache[seq] = (k_input.detach().clone(), k.detach(), v.detach())
+                while len(cache) > _MAX_CROSS_KV_ENTRIES:
+                    cache.popitem(last=False)
+            return q, k, v
 
         qkv = None
         if self.is_selfattn and not has_patch and config.USE_COMBINED_LINEAR and hasattr(self, "combined_qkv"):

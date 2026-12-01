@@ -1,0 +1,193 @@
+# `rtx3050-comfy-opt` 코드별 구현 상세 및 설계 이유
+
+이 문서는 `rtx3050-comfy-opt` 확장의 각 파일·함수별로 **어떤 병목이나 버그 때문에 만들었는지(원인)**, **왜 지금의 구조로 구현했는지(설계 이유)**, 그리고 **실험 후 기각한 대안과 안전 폴백 조건**을 정리한 기술 문서입니다.
+
+모든 패치는 **ComfyUI 원본 소스(`ComfyUI/`)를 단 한 줄도 수정하지 않고**, ComfyUI-Manager 표준 커스텀 노드 진입점(`prestartup_script.py`, `__init__.py`)을 통해 런타임에 적용됩니다.
+
+---
+
+## 0. 대상 하드웨어 병목 요약 (설계의 전제)
+
+이 확장의 모든 설계는 **RTX 3050 4GB Laptop (`0x25AB10DE` + `Zagitta/gpu-unlock` 2×)** 실측 Roofline에 근거합니다.
+
+| 자원 | 실측 상한 | 설계에 미친 핵심 제약 |
+|---|---:|---|
+| **VRAM** | `3,792 MiB` | 대형 모델(Anima 4GB, MOSS 5.1GB, SDXL 5.1GB, Krea2 14GB)이 VRAM을 초과하므로 **DynamicVRAM(VBAR) 스트리밍과 피크 활성 메모리 절감**이 최우선 |
+| **VRAM 대역폭** | `104.5 GB/s` (64-bit GDDR6) | Elementwise 체인(Norm, AdaLN, RoPE, SwiGLU, SiTU, Residual)의 중간 텐서 읽기/쓰기가 속도를 크게 깎음 → **커널 융합·in-place 연산**이 큰 효과 |
+| **PCIe Gen4 x4** | `6.28 GB/s` (Pinned H2D) | 불필요한 가중치 재전송(예: MOSS `TextEmbedder` 475 MB)이나 블록 단위 과잉 프리페치가 즉시 스톨로 직결 |
+| **연산 (45W TDP)** | INT8 `28 TOPS`, BF16 `21.3 TFLOPS`, FP16(fp16acc) `12.8 TFLOPS` | `gpu-unlock` 환경에서는 **BF16(FP32 누적)이 FP16(FP16 누적)보다 빠르거나 동등**하며, INT8 ConvRot은 BF16 대비 ~1.5× 빠름 |
+| **시스템 RAM / 스토리지** | `30 GiB RAM` + Gen4 NVMe (`btrfs`) | 14~28 GB 모델을 Pinned RAM에 잠그면 OS 페이지 캐시가 고갈되어 스왑 스레싱 발생 |
+
+---
+
+## 1. `prestartup_script.py` — `torch` 로드 전 CLI 인자 자동 보정
+
+### 인터셉트 지점
+- ComfyUI `main.py`는 `torch`와 `comfy.model_management`를 임포트하기 **전에** 각 커스텀 노드의 `prestartup_script.py`를 실행합니다.
+- 이 시점에 `comfy.cli_args.args`를 직접 수정합니다.
+
+### 원인 & 이렇게 구현한 이유
+1. **`--fast fp16_accumulation` 자동 제거 (`RTX3050_OPT_DISABLE_FP16_ACC=1`)**
+   - **원인**: `comfyui-launch`에 `--fast fp16_accumulation`이 켜져 있으면 ComfyUI가 BF16 모델(Anima 등)을 FP16으로 강제 전환하고 FP16 누적 GEMM을 호출합니다. `gpu-unlock` RTX 3050에서는 BF16(FP32 누적)이 이미 2× 언락(21.3 TFLOPS)되어 있는 반면 FP16 누적 커널은 12.8 TFLOPS에 머물러 **Anima FP16이 48%, INT8(비양자화 27% 레이어)이 36% 느려지는 역효과**가 발생했습니다.
+   - **구현 이유**: 사용자가 실행 스크립트를 고치지 않아도 `args.fast.discard(PerformanceFeature.Fp16Accumulation)`로 자동 해제해 BF16 네이티브 경로를 복원합니다. (`model_management`가 임포트되기 전이어야 `ALLOW_FP16_ACCUMULATION` 설정에 반영되므로 반드시 `prestartup_script.py` 단계에서 처리해야 합니다.)
+2. **Pinned RAM 5.2 GiB 상한 캡 + 파일 크기 기반 `fast_disk` (`storage_patch.py`, `RTX3050_OPT_MAX_PINNED_GB=5.2`)**
+   - **원인**: 리눅스 30 GiB RAM + 30 GiB Swap 환경에서 ComfyUI 기본 공식(`model_management.py:1651`)은 `MAX_PINNED_MEMORY = 26 GiB`를 할당해 Krea2/MOSS 실행 시 OS 페이지 캐시를 고갈시켰습니다. 반대로 `--disable-pinned-memory`를 전역으로 켜면(0 GiB) Krea2/MOSS는 쾌적하지만, 매 스텝 2.2 GB를 1.2초 만에 스트리밍해야 하는 **SDXL은 PCIe H2D 대역폭이 6.28 → 3.2 GB/s로 떨어지며 GPU 점유율이 `98.3% → 81.5%`로 하락(`1.24 → 1.43 s/it`)**했습니다.
+   - **구현 이유**: `MAX_PINNED_MEMORY`를 **`5.2 GiB`**로 상한 캡하고, `btrfs` NVMe `fast_disk=True`를 **파일 크기 `>= 7.2 GB` (`Qwen3.5-9B`, `MOSS SFT BF16`, `Krea2 Raw/Turbo`)에만 자동 활성화**했습니다. 그 결과 SDXL(`6.5~7.1 GB`, UNet `4.9 GB`)은 6.28 GB/s Pinned DMA를 유지해 **`33.7s` (`1.247 s/it`)**를 달성하면서도, Krea2/MOSS 대형 모델은 OS 페이지 캐시로 스트리밍되어 스왑 폭주 없이 공존합니다. (극단적으로 낮은 RSS가 필요하면 `RTX3050_OPT_DISABLE_PINNED=1`로 전면 비활성도 가능)
+3. **`--use-ck-attention` 자동 활성 (`RTX3050_OPT_AUTO_CK_ATTN=1`)**
+   - **원인**: Krea2/MOSS-Image의 긴 시퀀스(`L = 4096~6144`, `head_dim = 128`)에서 `comfy-kitchen` INT8 어텐션이 PyTorch SDPA 대비 **+15~23%** 빠릅니다.
+   - **구현 이유**: 사용자가 다른 어텐션 플래그(`--use-pytorch-cross-attention`, `--use-sage-attention` 등)를 명시하지 않은 경우에만 기본으로 켭니다.
+
+---
+
+## 2. `rtx3050_opt/storage_patch.py` — Linux `btrfs`/컨테이너 NVMe `fast_disk` 버그 수정
+
+### 인터셉트 지점
+- `comfy.storage.fast_storage(path)` 함수를 래핑(monkey-patch)합니다.
+
+### 원인
+- ComfyUI 내장 `comfy.storage.fast_storage(path)`는 `os.stat(path).st_dev`로 장치 번호(`major:minor`)를 얻어 `/sys/dev/block/{major}:{minor}`에서 NVMe 고속 SSD 여부를 판별합니다.
+- 하지만 **Linux `btrfs` 서브볼륨(및 Distrobox/Podman/Docker 컨테이너 마운트)** 환경에서는 커널이 가상 장치 번호 **`major = 0`**을 반환합니다. `/sys/dev/block/0:XX`는 존재하지 않으므로, 고속 PCIe Gen4 NVMe(WD_BLACK SN850X)인데도 `fast_storage()`가 `None`(`fast_disk=False`)을 반환하는 버그가 있었습니다.
+
+### 이렇게 구현한 이유
+1. **원본 우선 호출**: 먼저 ComfyUI 원본 `orig_fast_storage(path)`를 호출해 정상 판별(`ext4` 등)이면 그대로 반환합니다.
+2. **`/proc/self/mountinfo` 역추적 (`_resolve_mount_source`)**: 원본이 `None`을 반환한 경우에만 `/proc/self/mountinfo`에서 가장 긴 prefix 매칭 마운트 포인트의 실제 블록 장치(`/dev/nvme1n1p2` 등)를 찾고, ComfyUI 자체 `_physical_block_devices` / `_fast_nvme` 로직을 재사용해 고속 NVMe 여부를 판별합니다.
+3. **`DISABLE_PINNED_MEMORY` 조건부 가드 (핵심 A/B 발견)**:
+   - 실측 결과, Pinned RAM이 켜진 상태에서 `fast_disk=True`만 켜면 15 GB Pinned RAM이 페이지 캐시를 굶겨 Krea2가 **`88.4s → 114.5s`로 오히려 악화**되었습니다.
+   - 따라서 `mm.DISABLE_PINNED_MEMORY`가 `True`일 때(또는 `RTX3050_OPT_FORCE_FAST_DISK=1` 명시 시)에만 `btrfs` NVMe를 `fast_disk=True`로 반환하도록 안전장치를 두었습니다.
+4. **OS 호환성**: `platform.system() != "Linux"`면 설치를 건너뛰어 Windows/macOS의 ComfyUI 네이티브 감지 로직을 건드리지 않습니다.
+
+---
+
+## 3. `rtx3050_opt/triton_kernels.py` — 64-bit GDDR6 대역폭 절감용 커스텀 Triton 커널
+
+### 원인
+- RTX 3050 Laptop의 64-bit GDDR6(`104.5 GB/s`)에서 PyTorch의 분리된 elementwise 연산 체인은 중간 텐서를 VRAM에 쓰고 다시 읽느라 큰 시간을 낭비합니다.
+  - Krea2 SwiGLU `F.silu(gate).mul_(up)`: 203 MB 텐서를 두 번 읽고 쓰며 203 MB 추가 할당.
+  - Krea2 Gated Attention `out * F.sigmoid(gate)`: 76 MB 텐서를 두 번 읽고 쓰며 추가 할당.
+  - MOSS-Image `situ(hidden, gate)`: `(4*tanh(g/4)*sigmoid(g)) * (25*tanh(h/25))`가 **9개의 개별 PyTorch 커널**로 쪼개져 블록당 13.1 ms 소모.
+
+### 이렇게 구현한 이유
+1. **`_silu_mul_inplace_kernel` (`fused_silu_mul_inplace`)**:
+   - `gate`와 `up`을 FP32로 한 번 로드 → `silu(g) * u` 계산 → `gate` 버퍼에 **in-place** 저장.
+   - 추가 할당 `0`, 메모리 트래픽 절반(실측 **`1.88×` 가속**).
+2. **`_sigmoid_mul_inplace_kernel` & `_sigmoid_mul_inplace_2d_kernel` (`fused_sigmoid_mul_inplace`)**:
+   - `out = out * sigmoid(gate)`를 단일 패스 in-place로 처리.
+   - `CombinedLinear` 활성화 시 `gate`가 `qkvg.split(..., dim=-1)`로 인해 비연속(strided) 뷰가 되더라도 `.contiguous()` 복사(95 MB)를 만들지 않도록 **2D strided 커널**을 함께 구현했습니다.
+3. **`_situ_two_kernel` & `_situ_packed_kernel` (`fused_situ`, `fused_situ_packed`)**:
+   - `tl.extra.cuda.libdevice.tanh`와 `tl.sigmoid`를 FP32 레지스터 안에서 단일 패스로 계산.
+   - packed `[hidden | gate]` 버전은 `chunk(2, dim=-1)` 복사 없이 행(row) 오프셋으로 양쪽을 동시에 읽어 **PyTorch eager 대비 `6.71×` 가속 (`13.06 ms → 1.95 ms`)**.
+4. **안전 폴백**: Triton 미설치, CPU 텐서, 비표준 stride 등 조건 미충족 시 자동으로 PyTorch 구현으로 폴백합니다.
+
+---
+
+## 4. `rtx3050_opt/anima_patch.py` — Anima / Cosmos-Predict2 DiT 커널 융합
+
+### 인터셉트 지점
+- `comfy.ldm.cosmos.predict2.{Block.forward, FinalLayer.forward, Attention.__init__, Attention.compute_qkv, torch_attention_op, MiniTrainDIT._forward}`
+
+### 원인 & 이렇게 구현한 이유
+1. **`ck.adaln` 융합 (`Block.forward`, `FinalLayer.forward`)**:
+   - **원인**: 원본은 `LayerNorm(x) * (1 + scale) + shift`를 3~4개의 별도 커널과 중간 텐서로 실행했습니다.
+   - **구현 이유**: `comfy_kitchen.adaln` 단일 CUDA 커널로 대체해 Self-Attn / Cross-Attn / MLP / FinalLayer 전체의 정규화+변조 메모리 트래픽을 3× 줄였습니다.
+2. **In-place `ck.rms_rope_split_half_` (`Attention.compute_qkv`)**:
+   - **원인**: 원본 QK-Norm + RoPE가 새 텐서를 매번 할당하고 복사했습니다.
+   - **구현 이유**: 추론 시 연속 텐서 Q/K에 대해 `ck.rms_rope_split_half_` in-place 커널을 사용해 할당과 쓰기를 절반으로 줄였습니다(`CombinedLinear` 시에는 split 뷰용 `rms_rope_split_half1_` 분기 지원).
+3. **GEMM 에필로그 잔차 융합 (`comfy.ops.linear_input_act(..., residual=x, residual_scale=gate)`)**:
+   - **원인**: Self-Attn / Cross-Attn 출력과 MLP `layer2` 출력 직후 `x = x + gate * out`을 별도 커널로 수행해 VRAM 읽기/쓰기가 추가 발생했습니다.
+   - **구현 이유**: `B == 1 and T == 1 and residual_dtype == compute_dtype` 조건에서 출력 Linear의 GEMM 에필로그에 잔차 가산을 직접 융합합니다. 조건 미충족(`B > 1` 등) 시 `torch.addcmul`로 안전 폴백합니다.
+4. **Zero-overhead `.view()` / `.transpose()` (`fast_torch_attention_op`)**:
+   - **원인**: 핫 루프 내부의 `einops.rearrange` 호출이 파이썬 파싱·오버헤드를 유발했습니다.
+   - **구현 이유**: 4D 텐서에 대해 순수 `.transpose(1, 2)` + `skip_reshape=True`로 대체하고 `AttentionTensorContainer`로 수명을 즉시 해제해 피크 VRAM을 낮췄습니다.
+5. **선택적 `gelu_tanh` 양자화기 융합 (`RTX3050_OPT_ANIMA_GELU_TANH`, 기본값 `0`)**:
+   - **구현 이유**: `linear_input_act(..., "gelu_tanh")`는 GELU를 INT8 ConvRot 양자화기 안에 녹여 추가 +3% 빠르지만(`28.27s → 27.37s`), `erf` GELU를 `tanh`로 근사(PSNR `37.72 → 33.62 dB`)하므로 **정확도 우선 원칙에 따라 기본값을 `0`(exact GELU)**으로 두고 opt-in으로 제공합니다.
+6. **Cross-Attention `(k, v)` 비트 완전 일치 LRU 캐시 (`RTX3050_OPT_ANIMA_CACHE_KV=1`)**:
+   - **원인**: Anima(28블록) 및 **Anima-2.9B(40블록)**는 매 포워드 패스마다 고정된 텍스트 임베딩 `context`에 대해 `k_proj(context)`, `v_proj(context)`, `k_norm`, `v_norm`을 28~40회 반복 계산했습니다.
+   - **구현 이유**: `not self.is_selfattn` 경로에서 `torch.equal` + `_cross_kv_weight_signature()` 기반 LRU(크기 2: `pos`/`neg` CFG 대응) 캐시를 적용해 `Anima-2.9B` Warm 시간을 **`67.08s → 61.70s` (-5.38초 추가 단축, Baseline 대비 `1.29×`)**로 줄이면서 출력 이미지는 **`PSNR = ∞ dB / MAE = 0.000 / SSIM = 1.000000` (비트 완전 일치)**을 유지했습니다.
+7. **확장성**: 블록 수(`num_blocks`)를 하드코딩하지 않고 `Block.forward`를 패치하므로 28블록 Anima-2B뿐 아니라 **40블록 `Anima-2.9B`에도 자동 적용**됩니다.
+
+---
+
+## 5. `rtx3050_opt/krea2_patch.py` — Krea 2 SingleStreamDiT 커널 융합
+
+### 인터셉트 지점
+- `comfy.ldm.krea2.model.{SingleStreamBlock.forward, Attention.forward, LastLayer.forward, SingleStreamDiT._forward}`
+
+### 원인 & 이렇게 구현한 이유
+1. **FP32 캐스트 제거 + Scale Folding `ck.rms_adaln`**:
+   - **원인**: 원본 Krea2는 RMSNorm과 AdaLN을 위해 75 MB 활성 텐서를 FP32(150 MB)로 업캐스트한 뒤 `norm(x) * (1 + scale) + shift`를 여러 커널로 수행했습니다.
+   - **구현 이유**: Krea2의 `RMSNorm` 가중치가 `(1 + ns)` 형태이므로 대수적으로 전개해:
+     $$(1 + s)(1 + ns) = 1 + (s + ns + s \cdot ns)$$
+     유효 스케일 `eff_scale = s + ns + s * ns`를 구해 **`ck.rms_adaln` 단일 커널**로 대체했습니다. (FP32 업캐스트 제거, 오차 1 ULP 이내)
+2. **In-place `ck.rms_rope_`**:
+   - **원인**: 원본 QKNorm + RoPE가 FP32 업캐스트 및 새 텐서 할당을 수행했습니다.
+   - **구현 이유**: `(B, L, H, D)` 레이아웃에서 `ck.rms_rope_`를 in-place 실행해 메모리 트래픽과 피크 VRAM을 크게 줄였습니다.
+3. **네이티브 GQA (`enable_gqa=True`, `RTX3050_OPT_KREA2_GQA=1`)**:
+   - **원인**: Krea2는 48 Q-head / 12 KV-head (4:1 GQA) 구조인데, 원본은 매 블록 `k.repeat_interleave(4)`와 `v.repeat_interleave(4)`로 KV 텐서를 4배 복제(블록당 수십 MB 복사)했습니다.
+   - **구현 이유**: `optimized_attention_masked(..., enable_gqa=True)`를 활성화해 KV 복제를 완전히 제거했습니다(`max_abs_diff = 0.0` 완전 일치).
+4. **Triton `fused_silu_mul_inplace` & `fused_sigmoid_mul_inplace`**:
+   - `mlp.gate`/`mlp.up` SwiGLU와 어텐션 게이트 `out * sigmoid(gate)`를 단일 패스 in-place로 융합했습니다.
+5. **GEMM 에필로그 잔차 융합 (`wo`, `mlp.down`)**:
+   - `x.shape[0] == 1`일 때 `linear_input_act(..., residual=x, residual_scale=gate)`로 `x + gate * out`을 INT8 GEMM 에필로그에 융합했습니다.
+6. **기각된 실험 — `CombinedLinear` + 블록 프리페치 (`RTX3050_OPT_COMBINED_LINEAR`, 기본값 `0`)**:
+   - **원인**: 이론상 `wq+wk+wv+gate` 통합과 `mlp.gate+up` 통합은 ConvRot 양자화 횟수를 4회→1회, 2회→1회로 줄여주지만, **4 GB VRAM에서는 블록 2개(각 460 MB)를 동시에 핀 고정 + 406 MB 통합 SwiGLU 출력을 한 번에 점유하면서 VBAR 축출·재폴트 스톨**이 발생했습니다(GPU 점유율 `96.8% → 80.5%`, 전력 `44.6W → 36.1W`, Warm **`76.45s → 102.85s` 역행**).
+   - **구현 이유**: 8 GB 이상 VRAM GPU를 위한 실험 토글로만 코드를 보존하고 **기본값을 `False`**로 잠갔습니다.
+
+---
+
+## 6. `rtx3050_opt/moss_patch.py` — MOSS-Image 정확 캐싱 및 Triton `situ` 융합
+
+### 인터셉트 지점
+- `comfy.ldm.moss_image.model.{TextEmbedder.forward, MOSSImage.rope, situ}`
+- `comfy.ops.INPUT_ACT_EAGER["situ"]`
+
+### 원인 & 이렇게 구현한 이유
+1. **기본 ComfyUI 코드의 특성**:
+   - `ComfyUI 0.44.0`의 `moss_image/model.py`는 이미 `ck.rms_adaln`, `ck.rms_rope_split_half`, `fused_qkv`, `ffn_up_gate`, `linear_input_act(..., "situ")`, 블록 프리페치 + `malloc_graph`를 내장해 Baseline부터 45W 커널 하한(`1.75 s/pass`)의 **88.4%**를 쓰고 있었습니다.
+2. **`TextEmbedder` 비트 일치 정확 LRU 캐시 (`RTX3050_OPT_MOSS_CACHE_TE=1`)**:
+   - **원인**: 실제 포워드 프로파일링 결과, `timestep` 및 노이즈 잠재변수 `x`와 완전히 무관한 **475 MB BF16 `TextEmbedder`**(`proj` + 2 `TextBlock`)가 매 패스마다 PCIe로 스트리밍되며 **패스당 ~90 ms**를 쓰고 VRAM에서 DiT 블록 4개를 밀어내고 있었습니다.
+   - **구현 이유**:
+     - 최대 4개 엔트리(CFG의 `pos`/`neg` 교차 호출 커버), 최대 16 MiB VRAM 예산의 LRU 캐시를 구현했습니다.
+     - 해시 충돌 가능성을 없애기 위해 입력 텐서(`x`, `pe`, `mask`)에 대해 GPU **`torch.equal` 완전 일치 검사**를 수행합니다(512 KB 기준 0.015 ms, 오차 `0.0`).
+     - LoRA 적용/해제나 가중치 변경을 놓치지 않도록 `_te_weight_signature()`로 파라미터 ID, `weight_function`/`bias_function`을 검증하며, `torch.inference_mode()`에서 `p._version` 접근 시 발생하는 `RuntimeError`를 피하기 위해 `0 if p.is_inference() else p._version` 가드를 적용했습니다.
+     - `in_training`, 커스텀 `patches`, 초대형 입력(`> 4 MiB`) 시 자동으로 캐시를 우회합니다.
+3. **`MOSSImage.rope` 주파수 테이블 캐시 (`RTX3050_OPT_MOSS_CACHE_ROPE=1`)**:
+   - `(h, w, text_len, device, ref_shapes, f_offset, rope_options)` 튜플을 키로 LRU(4개) 캐싱해 매 패스 `3.2 ms`의 삼각함수 계산을 제거했습니다(`max_diff = 0.0`).
+4. **Triton `fused_situ` 패치 (`RTX3050_OPT_TRITON=1`)**:
+   - `TextBlock`과 비양자화 BF16/FP16 MOSS 체크포인트의 `situ`를 `fused_situ` / `fused_situ_packed`로 교체해 `6.71×` 가속(BF16 모델 기준 패스당 `-467 ms`).
+5. **기각된 실험 — MOSS `Block` 내부 커널 변경**:
+   - `ck.int8_linear_rms_modulated` + `shift @ W^T`: `convrot=True` 경로에서 `7.8 ms → 50.0 ms`로 급락해 기각.
+   - `ck.rms_rope_split_half1_` (in-place): 2회 커널 실행 + strided `qkv` 메모리 비연속성으로 `1.04 ms → 1.19 ms`로 소폭 느려져 기각.
+   - `proj["o"]` / `ffn_down` 잔차 에필로그 융합: `MOSSImage._forward`가 `malloc_graph_begin(device)` 영역 안에서 `x.addcmul_` in-place 버퍼 재사용에 의존하는데, `linear_input_act(..., residual=x)`가 새 텐서를 반환해 메모리 컴파일러 재사용을 깨뜨려 `+37 ms` 역행(`1974 ms → 2012 ms`) → 기각.
+
+---
+
+## 7. `rtx3050_opt/nodes.py` 및 `config.py`, `__init__.py`
+
+- **`__init__.py`**: 각 패치(`storage_patch`, `anima_patch`, `krea2_patch`, `moss_patch`)를 개별 `try/except`로 격리 로드해, 향후 ComfyUI 업데이트로 특정 모델 모듈 구조가 바뀌더라도 나머지 패치와 ComfyUI 부팅에 영향이 없도록 했습니다.
+- **`config.py`**: 모든 패치와 세부 커널을 `RTX3050_OPT_*` 환경 변수로 즉시 켜고 끌 수 있도록 중앙 관리합니다.
+- **`nodes.py` (`RTX3050RegionalCompile`)**: ComfyUI 기본 `TorchCompileModel`은 `disable_dynamic=True`를 강제해 4 GB VRAM에서 OOM/5× 속도 저하(`208.6s`)를 일으키고 `--use-ck-attention`과 충돌합니다. 따라서 기본 자동 컴파일은 채택하지 않고, 필요 시 블록 단위로만 컴파일할 수 있는 선택형 노드로만 제공합니다.
+
+---
+
+## 8. `rtx3050_opt/sdxl_patch.py` — SDXL U-Net ($\epsilon$-pred / v-pred / Flow Matching 공용)
+
+### 인터셉트 지점
+- `comfy.ldm.modules.diffusionmodules.openaimodel.UNetModel.forward`
+- `comfy.ldm.modules.attention.{GEGLU.forward, CrossAttention.forward}`
+
+### 원인 & 이렇게 구현한 이유
+1. **스코프 한정 `allow_fp16_accumulation = True` (`UNetModel.forward`)**:
+   - **원인**: `prestartup_script.py`가 Anima(BF16)를 위해 `--fast fp16_accumulation`을 전역 해제하면, FP16으로 실행되는 SDXL은 `gpu-unlock`의 2× FP16 누적 경로를 타지 못해 **`38.50s → 50.49s` (+31% 역행)**이 발생했습니다.
+   - **구현 이유**: `UNetModel.forward` 진입 시 `x.dtype == torch.float16`이면 `torch.backends.cuda.matmul.allow_fp16_accumulation = True`를 켜고 `finally:`에서 즉시 복원해, **Anima BF16에는 전혀 영향을 주지 않으면서 SDXL의 2× FP16 Tensor Core 속도를 복원**합니다.
+2. **Triton `fused_geglu_packed` (`GEGLU.forward`, `triton_kernels.py`)**:
+   - **원인**: SDXL의 70개 `BasicTransformerBlock`이 매 패스 `x * F.gelu(gate)`로 40.2 ms의 메모리 대역폭을 소비했습니다.
+   - **구현 이유**: `tl.extra.cuda.libdevice.erf` 기반 정확 GELU를 단일 패스 Triton 커널로 융합해 VRAM 트래픽을 3× 줄이고 중간 텐서 할당을 제거했습니다(오차 1 FP16 ULP `0.0078`).
+3. **하이브리드 어텐션 분기 (`CrossAttention.forward`)**:
+   - **원인**: 마이크로벤치마크 결과 SDXL의 Cross-Attention(`Lk=77`)에서는 PyTorch SDPA가 `ck_int8`보다 **`1.89×` 빠르고(`0.091 vs 0.172ms`)**, `32×32` Self-Attention(`L=1024`, 60블록)에서도 SDPA가 **`1.12×` 빠르지만(`0.280 vs 0.313ms`)**, `64×64` Self-Attention(`L=4096`, 10블록)에서는 반대로 `ck_int8`가 **`1.20×` 빠릅니다(`1.752 vs 2.108ms`)**.
+   - **구현 이유**: `k.shape[1] <= 256 or q.shape[1] <= 1024`면 PyTorch FlashAttention-2 SDPA로, 그 초과(`64×64+` Self-Attn)는 `ck_int8`로 자동 라우팅해 양쪽의 장점만 취했습니다.
+4. **Cross-Attention (`attn2`) KV LRU 캐시 (`CrossAttention.forward`)**:
+   - 70개 블록의 고정 텍스트 `context`에 대한 `to_k(context)`, `to_v(context)` 140개 GEMM을 `torch.equal` + 가중치/LoRA 서명으로 정확 캐싱합니다(`B=1` 및 `B=2` 배치 CFG 모두 지원).
+5. **`cudnn.benchmark = True` (`RTX3050_OPT_SDXL_CUDNN_BENCH=1`)**:
+   - **원인**: PyTorch 기본 cuDNN 휴리스틱(`False`)은 RTX 3050 `sm_86`에서 차선 Conv2d 커널을 선택해 Warm `1.361 s/it`에 머무릅니다.
+   - **구현 이유**: `cudnn.benchmark = True`는 해상도당 첫 실행 시 ~25초 탐색 비용이 있지만, 이후 모든 Warm 이미지에서 **`1.361 → 1.247 s/it` (`-4.4~4.9초/장`, `1.14×`)**를 지속적으로 절감합니다. (단발성 해상도 변경 테스트 시 `RTX3050_OPT_SDXL_CUDNN_BENCH=0`으로 끌 수 있음)
+6. **예측 방식 무관 범용성**: $\epsilon$-pred (`Animagine XL 4.0`), v-pred (`NoobAI-XL-Vpred-v1.0`), Flow Matching (`nyaflow-xl-alpha`) 모두 동일한 `UNetModel`·`BasicTransformerBlock`을 쓰므로 **3종 모두 동일하게 `1.13~1.14×` 가속 (`SSIM 0.976~0.9985`)**이 적용됩니다.

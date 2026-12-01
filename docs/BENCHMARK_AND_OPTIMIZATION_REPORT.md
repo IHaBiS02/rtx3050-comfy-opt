@@ -109,23 +109,54 @@
 | **Baseline** | `--use-ck-attention --fast fp16_accumulation` | 84.95 | **64.96** | 63.63 | 3.960 | 1.980 | 12.9 GiB | 8.6 GiB | 23 |
 | `moss_existing_ext` | 기존 확장 (`moss_patch` 미적용) | 81.15 | **66.14** | 63.86 | 3.977 | 1.989 | 3.3 GiB | 18.5 GiB | 13 |
 | **`moss_opt`** | **확장 + `moss_patch` (`te_cache` + `rope_cache` + Triton `fused_situ`)** | **76.06** (`1.12×`) | **63.14** (`1.03×`) | **61.58** | **3.814** (`1.04×`) | **1.907** (하한의 **91.8%**) | **3.2 GiB** | **18.5 GiB** | **4** |
+| `moss_sft_bf16_base` | `moss_image_sft_bf16.safetensors` (10.16 GB) Baseline | 144.11 | — | 126.58 | 7.554 | 3.777 | 17.4 GiB | 3.5 GiB | 1,688 (Cold) |
+| **`moss_sft_bf16_opt`** | **`moss_image_sft_bf16` + 확장 (`fused_situ` `6.71×` + `te_cache` + `fast_disk`)** | **130.34** (`1.11×`) | — | **112.94** (`1.12×`) | **6.621** (`1.14×`) | **3.311** (`-467 ms/pass`) | **8.5 GiB** | **12.8 GiB** | — |
 
 ### MOSS-Image 핵심 발견
-1. **기본 ComfyUI 0.44.0의 높은 기본 최적화 수준**: `comfy/ldm/moss_image/model.py`는 이미 `ck.rms_adaln`, `ck.rms_rope_split_half`, `fused_qkv`, `ffn_up_gate`, `linear_input_act(..., "situ")`, 블록 프리페치 + `malloc_graph`를 기본 내장해 Baseline부터 45W 순수 커널 하한의 88.4%를 달성합니다.
-2. **`TextEmbedder` 정확 캐싱 (`moss_patch.py`)**: `timestep`과 무관한 475 MB BF16 `TextEmbedder`가 매 패스마다 PCIe로 스트리밍되어 ~90 ms/pass + VRAM 축출을 유발하던 병목을 `torch.equal` + 가중치/LoRA 서명 기반 LRU 캐시로 제거(`max_diff = 0.0`, `cosine = 1.0`). `rope` 캐싱(`-3.2 ms/pass`)과 합쳐 패스당 **-73~95 ms** 절감(50스텝 CFG 3 기준 ~7.5~9.5초 단축), 45W 커널 하한 효율 **88.4% → 91.8%**.
-3. **Triton `fused_situ` 커널 (`6.71×` 가속)**: 비양자화 BF16/FP16 MOSS 체크포인트 및 `TextBlock`에서 9개 PyTorch 커널로 실행되던 `situ`를 단일 Triton 패스로 융합(`13.06 ms → 1.95 ms`, BF16 모델 기준 패스당 **-467 ms** 절감).
-4. **메모리 압박 해소 및 화질**: Peak RSS **`12.9 → 3.2 GiB`** (-9.7 GiB), 가용 RAM **`8.6 → 18.5 GiB`**, Cold **`-8.9초`**, 출력 이미지 유사도 **`GlobalSSIM 0.9773`**(육안 동일).
+1. **구조 검증 (`heal_int8` vs `sft_int8` vs `sft_bf16`)**: `moss_image_heal_int8_convrot`와 `moss_image_sft_int8_convrot`는 757개 텐서 키·dtype·shape **100% 동일(`0 diffs`)**. `moss_image_sft_bf16` 역시 동일한 42블록 `fused_qkv=True` 구조(`0 shape diffs`, 차이는 `int8_convrot`의 `.weight_scale` 168개 / `.comfy_quant` 168개 / `comfy_attention.config` 42개뿐).
+2. **기본 ComfyUI 0.44.0의 높은 기본 최적화 수준**: `comfy/ldm/moss_image/model.py`는 이미 `ck.rms_adaln`, `ck.rms_rope_split_half`, `fused_qkv`, `ffn_up_gate`, `linear_input_act(..., "situ")`, 블록 프리페치 + `malloc_graph`를 기본 내장해 INT8 Baseline부터 45W 순수 커널 하한의 88.4%를 달성합니다.
+3. **`TextEmbedder` 정확 캐싱 (`moss_patch.py`)**: `timestep`과 무관한 475 MB BF16 `TextEmbedder`의 매 패스 PCIe 스트리밍(~90 ms/pass)을 `torch.equal` + 가중치/LoRA 서명 LRU 캐시로 제거(`max_diff = 0.0`, `cosine = 1.0`). INT8 기준 45W 커널 하한 효율 **88.4% → 91.8%**.
+4. **Triton `fused_situ` 커널 (`6.71×` 가속)**: 비양자화 **`moss_image_sft_bf16`**에서 9개 PyTorch 커널로 실행되던 `situ`를 단일 Triton 패스로 융합해 실측 **`7.554 → 6.621 s/it` (`-0.933 s/it`, `1.14×`, `GlobalSSIM 0.9284`)**, Peak RSS **`17.4 → 8.5 GiB`** 달성.
 
 ---
 
-## 5. ComfyUI 확장 인터셉트 가능성 및 아키텍처 결론
+## 5. Anima-2.9B & SDXL Anime (일반 $\epsilon$-pred / v-pred / Flow Matching) A/B 결과
+
+### 5-1. `Gazingstars123/Anima-2.9B` (`Anima-2.9B-preview-v1_int8_convrot.safetensors`, 40블록, `1024×1024`, 24st, CFG 4.0, `er_sde/sgm_uniform`)
+
+| 구성 | Cold (s) | **Warm (s)** | Sampler (s) | Steady (s/it) | Baseline 대비 | 화질 일치도 |
+|---|---:|---:|---:|---:|---:|---|
+| **Baseline** (`--use-ck-attention --fast fp16_accumulation`) | 90.14 | **79.49** | 78.31 | 3.242 | 1.00× | 기준 |
+| `anima29b_opt` (커널 융합 + BF16 복원) | 74.74 | **67.08** | 65.87 | 2.711 | 1.19× | GlobalSSIM 0.9271 |
+| **`anima29b_opt_kv` (+ Cross-Attn KV 캐시)** | **72.66** | **61.70** | **60.53** | **2.500** | **1.29× (-17.8s)** | `opt` 대비 **PSNR ∞ dB / SSIM 1.0000** |
+
+### 5-2. SDXL Anime 3종 (`1024×1024`, 25 steps, CFG 5.0 / 5.96)
+
+| 모델 (예측 방식) | 모드 | Cold (s) | **Warm (s)** | Steady (s/it) | Baseline 대비 | 화질 일치도 (vs Base) |
+|---|---|---:|---:|---:|---:|---|
+| **Animagine XL 4.0** ($\epsilon$-pred)<br>`euler_ancestral / normal`, CFG 5.0 | Baseline (`ck-attn + fp16_acc`) | 53.13 | **38.50** | 1.412 | 1.00× | 기준 |
+| | Baseline (`SDPA + fp16_acc`) | 50.88 | **38.23** | 1.398 | 1.01× | — |
+| | 구 확장 (`sdxl_patch` 전) | 56.68 | **50.49** | 1.842 | 0.76× (역행 발견→수정) | — |
+| | **`sdxl_patch` (통합 6G Pinned + `cudnn_bench=1`)** | 78.00* | **33.74** | **1.247** | **1.14× (-4.8s)** | **PSNR 27.15 dB / SSIM 0.9869** |
+| | `sdxl_patch` (`cudnn_bench=0`) | **52.43** | **38.41** | **1.361** | 1.04× (스텝당) | — |
+| **NoobAI-XL-Vpred-v1.0** (v-pred)<br>`euler / normal`, CFG 5.0, RescaleCFG 0.7 | Baseline | 55.09 | **39.60** | 1.457 | 1.00× | 기준 |
+| | **`sdxl_patch` (`cudnn_bench=1`)** | 81.45* | **34.96** | **1.285** | **1.13× (-4.6s)** | **PSNR 40.65 dB / SSIM 0.9985** |
+| **nyaflow-xl-alpha** (Flow Matching)<br>`ModelSamplingSD3(2.5)`, `euler/normal`, CFG 5.96 | Baseline | 54.94 | **39.52** | 1.460 | 1.00× | 기준 |
+| | **`sdxl_patch` (`cudnn_bench=1`)** | 80.55* | **34.59** | **1.279** | **1.14× (-4.9s)** | **PSNR 24.11 dB / SSIM 0.9763** |
+
+*\*`cudnn.benchmark=True`는 해상도당 첫 1회 ~25초 알고리즘 탐색 후 이후 모든 Warm 이미지에서 1.13~1.14× 가속을 유지합니다(`RTX3050_OPT_SDXL_CUDNN_BENCH=0`으로 토글 가능).*
+
+---
+
+## 6. ComfyUI 확장 인터셉트 가능성 및 아키텍처 결론
 
 **결론: `ComfyUI/` 소스를 단 한 줄도 수정하지 않고, 외부 ComfyUI 확장(`--extra-model-paths-config`)만으로 런타임 연산 인터셉트 및 커널 융합이 완벽하게 가능합니다.**
 
 - **로드 메커니즘**: `ComfyUI/main.py`는 `--extra-model-paths-config`로 지정된 YAML의 `custom_nodes` 경로를 스캔해 임포트합니다.
 - **인터셉트 지점**:
-  1. `comfy.storage.fast_storage`: btrfs/컨테이너 `/proc/self/mountinfo` 기반 NVMe 자동 판별 (`--disable-pinned-memory` 시 활성).
-  2. `comfy.ldm.cosmos.predict2.{Block, FinalLayer, Attention, torch_attention_op}`: Anima 블록 포워드 가로채기.
-  3. `comfy.ldm.krea2.model.{SingleStreamBlock, Attention, LastLayer}`: Krea2 블록/어텐션 포워드 가로채기.
+  1. `comfy.storage.fast_storage` & `comfy.model_management.MAX_PINNED_MEMORY`: 5.2 GiB Pinned 상한 + 대형 파일(`>= 7.2 GB`) btrfs NVMe `fast_disk` 자동 판별.
+  2. `comfy.ldm.cosmos.predict2.{Block, FinalLayer, Attention, torch_attention_op}`: Anima / Anima-2.9B 커널 융합 + Cross-Attn KV 캐시.
+  3. `comfy.ldm.krea2.model.{SingleStreamBlock, Attention, LastLayer}`: Krea2 커널 융합 + 네이티브 GQA.
   4. `comfy.ldm.moss_image.model.{MOSSImage.rope, TextEmbedder.forward, situ}` & `comfy.ops.INPUT_ACT_EAGER["situ"]`: MOSS-Image 캐싱 및 Triton `situ` 융합.
+  5. `comfy.ldm.modules.diffusionmodules.openaimodel.UNetModel` & `comfy.ldm.modules.attention.{GEGLU, CrossAttention}`: SDXL 스코프 `fp16_acc`, Triton `GEGLU`, 하이브리드 어텐션, Cross-Attn KV 캐시.
 - **안전성**: 학습 모드(`in_training`), 비-CUDA 텐서, `timestep_zero_index`, 커스텀 `attn1_patch` 등 예외 경로는 자동으로 ComfyUI 원본 메서드로 폴백합니다.

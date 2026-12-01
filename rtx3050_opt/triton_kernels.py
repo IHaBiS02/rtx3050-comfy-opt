@@ -116,6 +116,24 @@ if TRITON_AVAILABLE:
         res = (4.0 * t_g * tl.sigmoid(g)) * (25.0 * t_h)
         tl.store(out_ptr + row * F + cols, res, mask=mask)
 
+    @triton.jit
+    def _geglu_packed_kernel(
+        x_ptr,
+        out_ptr,
+        M,
+        F,
+        BLOCK_F: tl.constexpr,
+    ):
+        row = tl.program_id(0)
+        col_blk = tl.program_id(1)
+        cols = col_blk * BLOCK_F + tl.arange(0, BLOCK_F)
+        mask = (row < M) & (cols < F)
+        base = row * (2 * F)
+        a = tl.load(x_ptr + base + cols, mask=mask).to(tl.float32)
+        b = tl.load(x_ptr + base + F + cols, mask=mask).to(tl.float32)
+        gelu_b = 0.5 * b * (1.0 + tl.extra.cuda.libdevice.erf(b * 0.7071067811865475))
+        tl.store(out_ptr + row * F + cols, a * gelu_b, mask=mask)
+
 
 def fused_silu_mul_inplace(gate: torch.Tensor, up: torch.Tensor, use_triton: bool = True) -> torch.Tensor:
     """Computes `gate = silu(gate) * up` in-place in a single memory pass."""
@@ -221,3 +239,24 @@ def fused_situ_packed(x: torch.Tensor, use_triton: bool = True) -> torch.Tensor:
         return out
     hidden, gate = x.chunk(2, dim=-1)
     return (4.0 * torch.tanh(gate / 4.0) * torch.sigmoid(gate)) * (25.0 * torch.tanh(hidden / 25.0))
+
+
+def fused_geglu_packed(x: torch.Tensor, use_triton: bool = True) -> torch.Tensor:
+    """Computes exact GEGLU `x_a * gelu(x_b)` on a packed `[..., 2*F]` tensor in one pass."""
+    if (
+        use_triton
+        and TRITON_AVAILABLE
+        and x.is_cuda
+        and x.is_contiguous()
+        and x.ndim >= 2
+        and (x.shape[-1] % 2 == 0)
+    ):
+        F = x.shape[-1] // 2
+        M = x.numel() // x.shape[-1]
+        out = torch.empty((*x.shape[:-1], F), device=x.device, dtype=x.dtype)
+        BLOCK_F = 1024
+        grid = (M, triton.cdiv(F, BLOCK_F))
+        _geglu_packed_kernel[grid](x, out, M, F, BLOCK_F=BLOCK_F)
+        return out
+    a, b = x.chunk(2, dim=-1)
+    return a * torch.nn.functional.gelu(b)

@@ -46,6 +46,13 @@ def _install_all():
         except Exception as e:
             logger.warning("[rtx3050_comfy_opt] moss_patch failed: %s", e)
 
+    if config.PATCH_SDXL:
+        try:
+            from .rtx3050_opt import sdxl_patch
+            sdxl_patch.install()
+        except Exception as e:
+            logger.warning("[rtx3050_comfy_opt] sdxl_patch failed: %s", e)
+
 
 _install_all()
 

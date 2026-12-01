@@ -44,10 +44,10 @@ def _apply_prestartup_args():
             args.fast.discard(PerformanceFeature.Fp16Accumulation)
             changes.append("removed --fast fp16_accumulation (BF16 native path)")
 
-    if _env_bool("RTX3050_OPT_DISABLE_PINNED", True):
+    if _env_bool("RTX3050_OPT_DISABLE_PINNED", False):
         if not args.disable_pinned_memory:
             args.disable_pinned_memory = True
-            changes.append("enabled --disable-pinned-memory (OS page cache + fast_disk)")
+            changes.append("enabled --disable-pinned-memory (explicit override)")
 
     if _env_bool("RTX3050_OPT_AUTO_CK_ATTN", True):
         explicit_attn = any(
