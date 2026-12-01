@@ -1,0 +1,435 @@
+{
+  "name": "krea2_no_fp16acc",
+  "workflow": "krea2",
+  "unet": "krea2_hybrid_int8_convrot",
+  "compile": null,
+  "comfy_args": [
+    "--enable-manager",
+    "--preview-method",
+    "auto",
+    "--use-ck-attention"
+  ],
+  "extra_env": [],
+  "runs": [
+    {
+      "run_name": "run1_cold",
+      "error": null,
+      "exec_wall_s": 125.44,
+      "cached_nodes": [],
+      "node_timings": [
+        {
+          "node_id": "6",
+          "label": "Krea2AnimeCapgen",
+          "duration_s": 11.3732
+        },
+        {
+          "node_id": "12",
+          "label": "12",
+          "duration_s": 0.0021
+        },
+        {
+          "node_id": "7",
+          "label": "7",
+          "duration_s": 0.0014
+        },
+        {
+          "node_id": "3",
+          "label": "VAELoader",
+          "duration_s": 0.1634
+        },
+        {
+          "node_id": "21",
+          "label": "21",
+          "duration_s": 0.006
+        },
+        {
+          "node_id": "5",
+          "label": "5",
+          "duration_s": 0.0006
+        },
+        {
+          "node_id": "4",
+          "label": "4",
+          "duration_s": 0.0029
+        },
+        {
+          "node_id": "11",
+          "label": "11",
+          "duration_s": 0.0035
+        },
+        {
+          "node_id": "2",
+          "label": "CLIPLoader",
+          "duration_s": 0.675
+        },
+        {
+          "node_id": "10",
+          "label": "CLIPTextEncode (Neg)",
+          "duration_s": 5.7632
+        },
+        {
+          "node_id": "9",
+          "label": "CLIPTextEncode (Pos)",
+          "duration_s": 1.5763
+        },
+        {
+          "node_id": "1",
+          "label": "UNETLoader (Raw)",
+          "duration_s": 0.124
+        },
+        {
+          "node_id": "8",
+          "label": "8",
+          "duration_s": 0.0112
+        },
+        {
+          "node_id": "13",
+          "label": "KSamplerAdvanced (Raw 0-2)",
+          "duration_s": 46.1598
+        },
+        {
+          "node_id": "19",
+          "label": "19",
+          "duration_s": 0.0325
+        },
+        {
+          "node_id": "17",
+          "label": "UNETLoader (Turbo)",
+          "duration_s": 0.4887
+        },
+        {
+          "node_id": "18",
+          "label": "18",
+          "duration_s": 0.0956
+        },
+        {
+          "node_id": "20",
+          "label": "KSamplerAdvanced (Turbo 2-8)",
+          "duration_s": 56.1579
+        },
+        {
+          "node_id": "14",
+          "label": "VAEDecode",
+          "duration_s": 2.4926
+        }
+      ],
+      "sampler_steps": {
+        "13": {
+          "label": "KSamplerAdvanced (Raw 0-2)",
+          "node_duration_s": 46.1598,
+          "max_steps": 2,
+          "inter_step_s": [
+            12.0604
+          ],
+          "steady_step_median_s": 12.0604,
+          "steady_step_avg_s": 12.0604,
+          "overall_s_per_step": 23.0799
+        },
+        "20": {
+          "label": "KSamplerAdvanced (Turbo 2-8)",
+          "node_duration_s": 56.1579,
+          "max_steps": 6,
+          "inter_step_s": [
+            3.8996,
+            8.0292,
+            8.2843,
+            8.2388,
+            8.2168
+          ],
+          "steady_step_median_s": 8.2278,
+          "steady_step_avg_s": 8.1923,
+          "overall_s_per_step": 9.3597
+        }
+      },
+      "telemetry_all": {
+        "count": 486,
+        "gpu_util_pct": {
+          "avg": 71.6,
+          "median": 100.0,
+          "max": 100.0
+        },
+        "mem_util_pct": {
+          "avg": 68.33,
+          "median": 96.0,
+          "max": 100.0
+        },
+        "vram_used_mib": {
+          "avg": 2485.86,
+          "median": 2749.0,
+          "max": 3739.0
+        },
+        "power_w": {
+          "avg": 33.71,
+          "median": 42.05,
+          "max": 45.2
+        },
+        "temp_c": {
+          "avg": 64.09,
+          "median": 67.88,
+          "max": 71.75
+        },
+        "sm_mhz": {
+          "avg": 1257.68,
+          "median": 1342.0,
+          "max": 1680.0
+        },
+        "proc_rss_mib": {
+          "avg": 14325.57,
+          "median": 16262.19,
+          "max": 20486.79
+        },
+        "proc_swap_mib": {
+          "avg": 2448.97,
+          "median": 2231.04,
+          "max": 4992.35
+        },
+        "sys_mem_avail_mib": {
+          "avg": 5316.49,
+          "median": 2672.11,
+          "max": 18284.1
+        },
+        "sys_swap_used_mib": {
+          "avg": 18782.35,
+          "median": 18350.9,
+          "max": 22977.39
+        },
+        "proc_majflt_delta": 13008
+      },
+      "telemetry_samplers": {
+        "count": 394,
+        "gpu_util_pct": {
+          "avg": 84.09,
+          "median": 100.0,
+          "max": 100.0
+        },
+        "mem_util_pct": {
+          "avg": 80.83,
+          "median": 99.5,
+          "max": 100.0
+        },
+        "vram_used_mib": {
+          "avg": 2843.48,
+          "median": 2799.0,
+          "max": 3739.0
+        },
+        "power_w": {
+          "avg": 38.85,
+          "median": 44.41,
+          "max": 45.2
+        },
+        "temp_c": {
+          "avg": 67.04,
+          "median": 68.94,
+          "max": 71.75
+        },
+        "sm_mhz": {
+          "avg": 1397.8,
+          "median": 1357.0,
+          "max": 1680.0
+        },
+        "proc_rss_mib": {
+          "avg": 16605.14,
+          "median": 17322.25,
+          "max": 20486.79
+        },
+        "proc_swap_mib": {
+          "avg": 2870.43,
+          "median": 2239.73,
+          "max": 4992.35
+        },
+        "sys_mem_avail_mib": {
+          "avg": 3121.3,
+          "median": 2346.58,
+          "max": 13151.8
+        },
+        "sys_swap_used_mib": {
+          "avg": 19703.19,
+          "median": 20181.5,
+          "max": 22977.39
+        },
+        "proc_majflt_delta": 10859
+      }
+    },
+    {
+      "run_name": "run2_warm",
+      "error": null,
+      "exec_wall_s": 94.682,
+      "cached_nodes": [
+        "1",
+        "2",
+        "3",
+        "4",
+        "5",
+        "6",
+        "7",
+        "12",
+        "8",
+        "9",
+        "10",
+        "11",
+        "17",
+        "18",
+        "19"
+      ],
+      "node_timings": [
+        {
+          "node_id": "21",
+          "label": "21",
+          "duration_s": 0.0229
+        },
+        {
+          "node_id": "13",
+          "label": "KSamplerAdvanced (Raw 0-2)",
+          "duration_s": 37.4054
+        },
+        {
+          "node_id": "20",
+          "label": "KSamplerAdvanced (Turbo 2-8)",
+          "duration_s": 51.9645
+        },
+        {
+          "node_id": "14",
+          "label": "VAEDecode",
+          "duration_s": 1.9298
+        }
+      ],
+      "sampler_steps": {
+        "13": {
+          "label": "KSamplerAdvanced (Raw 0-2)",
+          "node_duration_s": 37.4054,
+          "max_steps": 2,
+          "inter_step_s": [
+            11.9949
+          ],
+          "steady_step_median_s": 11.9949,
+          "steady_step_avg_s": 11.9949,
+          "overall_s_per_step": 18.7027
+        },
+        "20": {
+          "label": "KSamplerAdvanced (Turbo 2-8)",
+          "node_duration_s": 51.9645,
+          "max_steps": 6,
+          "inter_step_s": [
+            4.0827,
+            8.0507,
+            8.1572,
+            8.179,
+            8.222
+          ],
+          "steady_step_median_s": 8.1681,
+          "steady_step_avg_s": 8.1522,
+          "overall_s_per_step": 8.6608
+        }
+      },
+      "telemetry_all": {
+        "count": 379,
+        "gpu_util_pct": {
+          "avg": 89.34,
+          "median": 100.0,
+          "max": 100.0
+        },
+        "mem_util_pct": {
+          "avg": 85.77,
+          "median": 100.0,
+          "max": 100.0
+        },
+        "vram_used_mib": {
+          "avg": 2757.99,
+          "median": 2785.0,
+          "max": 3249.0
+        },
+        "power_w": {
+          "avg": 40.74,
+          "median": 44.44,
+          "max": 45.26
+        },
+        "temp_c": {
+          "avg": 70.01,
+          "median": 70.81,
+          "max": 72.91
+        },
+        "sm_mhz": {
+          "avg": 1354.32,
+          "median": 1350.0,
+          "max": 1680.0
+        },
+        "proc_rss_mib": {
+          "avg": 18310.04,
+          "median": 18517.43,
+          "max": 19441.82
+        },
+        "proc_swap_mib": {
+          "avg": 2225.38,
+          "median": 2090.19,
+          "max": 4148.64
+        },
+        "sys_mem_avail_mib": {
+          "avg": 2419.54,
+          "median": 2284.64,
+          "max": 3805.32
+        },
+        "sys_swap_used_mib": {
+          "avg": 20326.95,
+          "median": 20205.24,
+          "max": 22164.02
+        },
+        "proc_majflt_delta": 747060
+      },
+      "telemetry_samplers": {
+        "count": 357,
+        "gpu_util_pct": {
+          "avg": 92.97,
+          "median": 100.0,
+          "max": 100.0
+        },
+        "mem_util_pct": {
+          "avg": 89.15,
+          "median": 100.0,
+          "max": 100.0
+        },
+        "vram_used_mib": {
+          "avg": 2856.45,
+          "median": 2881.0,
+          "max": 3249.0
+        },
+        "power_w": {
+          "avg": 41.76,
+          "median": 44.47,
+          "max": 45.26
+        },
+        "temp_c": {
+          "avg": 70.23,
+          "median": 70.91,
+          "max": 72.91
+        },
+        "sm_mhz": {
+          "avg": 1355.31,
+          "median": 1342.0,
+          "max": 1680.0
+        },
+        "proc_rss_mib": {
+          "avg": 18436.63,
+          "median": 18622.05,
+          "max": 19441.82
+        },
+        "proc_swap_mib": {
+          "avg": 2168.82,
+          "median": 2030.18,
+          "max": 3872.07
+        },
+        "sys_mem_avail_mib": {
+          "avg": 2345.5,
+          "median": 2279.03,
+          "max": 3795.94
+        },
+        "sys_swap_used_mib": {
+          "avg": 20268.46,
+          "median": 20140.61,
+          "max": 21888.49
+        },
+        "proc_majflt_delta": 740169
+      }
+    }
+  ],
+  "server_startup_s": 15.553
+}
