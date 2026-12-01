@@ -597,7 +597,7 @@ def test_12_krea2_hooks_instance_patch_nonmutation_and_grad():
     freqs = model.pe_embedder(pos)
 
     with torch.inference_mode():
-        # Verify caller input tensor is NEVER mutated in-place (both fused and non-fused)
+        # 1. Verify caller input tensor is NEVER mutated in-place (both fused and non-fused)
         for fuse_flag in (True, False):
             prev_fuse = config.KREA2_FUSE_RESIDUAL
             config.KREA2_FUSE_RESIDUAL = fuse_flag
@@ -609,39 +609,85 @@ def test_12_krea2_hooks_instance_patch_nonmutation_and_grad():
             finally:
                 config.KREA2_FUSE_RESIDUAL = prev_fuse
 
-        # Verify attn.forward instance patch & hooks run even when KREA2_FUSE_RESIDUAL=True
+        # 2. Verify optimized_attention_override returned buffer is NEVER mutated in-place
+        kept_bufs = []
+        def keeping_override(orig_fn, *a, **kw):
+            buf = orig_fn(*a, **kw).clone()
+            kept_bufs.append((buf, buf.clone()))
+            return buf
+        _ = blk(x.clone(), vec, freqs, transformer_options={"_rtx3050_uniform_t": True, "optimized_attention_override": keeping_override})
+        assert len(kept_bufs) == 1 and torch.equal(kept_bufs[0][0], kept_bufs[0][1]), "optimized_attention_override return tensor mutated in-place!"
+
         base_out = blk(x.clone(), vec, freqs, transformer_options={"_rtx3050_uniform_t": True})
-        inst_calls = []
-        orig_bound = blk.attn.forward
-        blk.attn.forward = lambda *a, **kw: (inst_calls.append(1), orig_bound(*a, **kw) * 1.5)[1]
-        patched_out = blk(x.clone(), vec, freqs, transformer_options={"_rtx3050_uniform_t": True})
-        del blk.attn.__dict__["forward"]
-        assert len(inst_calls) == 1 and not torch.equal(base_out, patched_out), "Krea2 attn.forward instance patch skipped!"
 
-        # Verify hooks on attn, qknorm.qnorm, prenorm, and mlp all execute and affect output
-        seen = {"attn": 0, "qnorm": 0, "mlp": 0, "prenorm": 0}
-        h_a = blk.attn.register_forward_hook(lambda m, i, o: (seen.__setitem__("attn", seen["attn"] + 1), o * 1.25)[1])
-        h_q = blk.attn.qknorm.qnorm.register_forward_hook(lambda m, i, o: (seen.__setitem__("qnorm", seen["qnorm"] + 1), o * 1.25)[1])
-        h_m = blk.mlp.register_forward_hook(lambda m, i, o: (seen.__setitem__("mlp", seen["mlp"] + 1), o * 1.25)[1])
-        h_p = blk.prenorm.register_forward_hook(lambda m, i, o: (seen.__setitem__("prenorm", seen["prenorm"] + 1), o)[1])
-        hooked_out = blk(x.clone(), vec, freqs, transformer_options={"_rtx3050_uniform_t": True})
-        h_a.remove(); h_q.remove(); h_m.remove(); h_p.remove()
-        assert all(v == 1 for v in seen.values()), f"Krea2 block hooks skipped: {seen}"
-        assert not torch.equal(base_out, hooked_out)
+        # 3. Test EVERY instance `.forward` patch & hook INDIVIDUALLY (never masking each other!)
+        for label, mod, call_fn in (
+            ("attn.forward", blk.attn, lambda: blk(x.clone(), vec, freqs, transformer_options={"_rtx3050_uniform_t": True})),
+            ("prenorm.forward", blk.prenorm, lambda: blk(x.clone(), vec, freqs, transformer_options={"_rtx3050_uniform_t": True})),
+            ("postnorm.forward", blk.postnorm, lambda: blk(x.clone(), vec, freqs, transformer_options={"_rtx3050_uniform_t": True})),
+            ("qknorm.forward", blk.attn.qknorm, lambda: blk(x.clone(), vec, freqs, transformer_options={"_rtx3050_uniform_t": True})),
+        ):
+            calls = []
+            orig_bound = mod.forward
+            if label == "qknorm.forward":
+                mod.forward = lambda q, k, _ob=orig_bound, _c=calls: (_c.append(1), tuple(t * 1.5 for t in _ob(q, k)))[1]
+            else:
+                mod.forward = lambda *a, _ob=orig_bound, _c=calls, **kw: (_c.append(1), _ob(*a, **kw) * 1.5)[1]
+            patched = call_fn()
+            del mod.__dict__["forward"]
+            assert len(calls) == 1 and not torch.equal(base_out, patched), f"Krea2 {label} instance patch skipped!"
 
-        # Verify txtfusion child forward hook bypasses text cache even AFTER warmup!
+        # Individual MLP hook ALONE (prenorm & attn untouched -> tests MLP branch independently!)
+        mlp_seen = []
+        h_m = blk.mlp.register_forward_hook(lambda m, i, o: (mlp_seen.append(1), o * 1.25)[1])
+        mlp_hooked = blk(x.clone(), vec, freqs, transformer_options={"_rtx3050_uniform_t": True})
+        h_m.remove()
+        assert len(mlp_seen) == 1 and not torch.equal(base_out, mlp_hooked), "Krea2 standalone MLP hook skipped!"
+
+        # LastLayer.norm.forward instance patch ALONE
+        t_last = torch.randn(1, 1, 128, device=DEVICE, dtype=DTYPE)
+        base_last = model.last(x.clone(), t_last)
+        last_calls = []
+        orig_last_norm = model.last.norm.forward
+        model.last.norm.forward = lambda v: (last_calls.append(1), orig_last_norm(v) * 1.5)[1]
+        patched_last = model.last(x.clone(), t_last)
+        del model.last.norm.__dict__["forward"]
+        assert len(last_calls) == 1 and not torch.equal(base_last, patched_last), "Krea2 LastLayer.norm.forward patch skipped!"
+
+        # 4. Warm text cache FIRST, then test BOTH child hook AND post-warmup txtmlp.forward instance patch!
         x_img = torch.randn(1, 4, 8, 8, device=DEVICE, dtype=DTYPE)
         ts = torch.tensor([0.5], device=DEVICE, dtype=torch.float32)
         ctx = torch.randn(1, 6, 2 * 64, device=DEVICE, dtype=DTYPE)
         out_warm = model(x_img, ts, ctx)
         assert len(model._rtx3050_txt_cache) == 1
+
         txt_hook_calls = []
         h_txt = model.txtmlp.register_forward_hook(lambda m, i, o: (txt_hook_calls.append(1), o * 2.0)[1])
         out_txt_hooked = model(x_img, ts, ctx)
         h_txt.remove()
         assert len(txt_hook_calls) == 1 and not torch.equal(out_warm, out_txt_hooked), "Krea2 text cache skipped child hook!"
 
-    # Verify full block autograd under torch.enable_grad() (in_training=False)
+        # Post-warmup txtmlp.forward instance patch (cache is STILL warm!)
+        txt_inst_calls = []
+        orig_txtmlp_fwd = model.txtmlp.forward
+        model.txtmlp.forward = lambda v: (txt_inst_calls.append(1), orig_txtmlp_fwd(v) * 2.5)[1]
+        out_txt_inst = model(x_img, ts, ctx)
+        del model.txtmlp.__dict__["forward"]
+        assert len(txt_inst_calls) == 1 and not torch.equal(out_warm, out_txt_inst), "Krea2 text cache returned stale result after txtmlp.forward patch!"
+
+        # 5. Custom `self.process_img` instance patch honored (not bypassed by _patchify_img_only / PE cache)
+        pi_calls = []
+        orig_pi = model.process_img
+        def custom_pi(xin, index=0):
+            pi_calls.append(index)
+            img_t, ids_t, h_t, w_t = orig_pi(xin, index=index)
+            return img_t * 1.5, ids_t + 3.0, h_t, w_t
+        model.process_img = custom_pi
+        out_pi = model(x_img, ts, ctx)
+        del model.__dict__["process_img"]
+        assert len(pi_calls) == 1 and not torch.equal(out_warm, out_pi), "Krea2 skipped custom self.process_img()!"
+
+    # 6. Verify full block autograd under torch.enable_grad() (in_training=False)
     for p in blk.parameters():
         p.requires_grad_(True)
     blk.zero_grad(set_to_none=True)
@@ -653,7 +699,7 @@ def test_12_krea2_hooks_instance_patch_nonmutation_and_grad():
         out_g.float().sum().backward()
     assert blk.prenorm.scale.grad is not None and blk.prenorm.scale.grad.abs().sum().item() > 0
     assert blk.mlp.down.weight.grad is not None and blk.mlp.down.weight.grad.abs().sum().item() > 0
-    print("[PASS] 12. Krea2 hooks, attn.forward patch, text child hook bypass, non-mutation & block autograd verified")
+    print("[PASS] 12. Krea2 override non-mutation, isolated hooks/patches, post-warmup txtmlp patch, process_img & autograd verified")
 
 
 def test_13_moss_child_hooks_block_patch_and_grad():
@@ -665,16 +711,24 @@ def test_13_moss_child_hooks_block_patch_and_grad():
     pe = torch.randn(1, 6, 1, 16, 2, 2, device=DEVICE, dtype=torch.float32)
 
     with torch.inference_mode():
-        # Warm cache first, then attach hook to child `te.proj`
+        # Warm cache first, then test BOTH child hook AND post-warmup te.proj.forward instance patch!
         out_warm = te(x, pe, transformer_options={})
         assert len(te._rtx3050_te_cache) == 1
+
         proj_calls = []
         h_proj = te.proj.register_forward_hook(lambda m, i, o: (proj_calls.append(1), o * 2.0)[1])
         out_hooked = te(x, pe, transformer_options={})
         h_proj.remove()
         assert len(proj_calls) == 1 and not torch.equal(out_warm, out_hooked), "MOSS TextEmbedder cache skipped child proj hook!"
 
-    # Verify Block.proj["o"] forward hook & instance patch run when MOSS_FUSE_ATTN_RESIDUAL=True
+        proj_inst_calls = []
+        orig_proj_fwd = te.proj.forward
+        te.proj.forward = lambda v: (proj_inst_calls.append(1), orig_proj_fwd(v) * 2.5)[1]
+        out_inst = te(x, pe, transformer_options={})
+        del te.proj.__dict__["forward"]
+        assert len(proj_inst_calls) == 1 and not torch.equal(out_warm, out_inst), "MOSS TextEmbedder returned stale cache after proj.forward patch!"
+
+    # Verify Block.proj["o"] forward hook AND instance `.forward` patch independently!
     blk = _init_finite(mm_moss.Block(
         dim=128, ffn_dim=128, num_heads=4, fused_qkv=True,
         operations=comfy.ops.disable_weight_init,
@@ -690,6 +744,26 @@ def test_13_moss_child_hooks_block_patch_and_grad():
         h_o.remove()
         assert len(o_calls) == 1 and not torch.equal(base_b, hooked_b), "MOSS Block.proj['o'] hook skipped!"
 
+        o_inst_calls = []
+        orig_o_fwd = blk.proj["o"].forward
+        blk.proj["o"].forward = lambda v: (o_inst_calls.append(1), orig_o_fwd(v) * 2.5)[1]
+        inst_b = blk(xb.clone(), mod, pe_b)
+        del blk.proj["o"].__dict__["forward"]
+        assert len(o_inst_calls) == 1 and not torch.equal(base_b, inst_b), "MOSS Block.proj['o'].forward patch skipped!"
+
+    # Verify MOSSImage._forward accepts full positional signature (ref_latents, ref_latents_method, ref_kv, context_attention_bias)
+    moss = _init_finite(mm_moss.MOSSImage(
+        dim=128, ffn_dim=128, num_heads=4, num_layers=1,
+        text_dim=64, latent_channels=16, fused_qkv=True,
+        operations=comfy.ops.disable_weight_init,
+    ).to(device=DEVICE, dtype=DTYPE).eval())
+    with torch.inference_mode():
+        xm = torch.randn(1, 16, 4, 4, device=DEVICE, dtype=DTYPE)
+        tm = torch.tensor([0.5], device=DEVICE, dtype=torch.float32)
+        cm = torch.randn(1, 6, 64, device=DEVICE, dtype=DTYPE)
+        out_pos = moss._forward(xm, tm, cm, {}, [], None, None, None)
+        assert out_pos.shape == xm.shape
+
     # Verify situ & situ_eager autograd under torch.enable_grad() (in_training=False)
     h_g = torch.randn(2, 16, 64, device=DEVICE, dtype=DTYPE, requires_grad=True)
     g_g = torch.randn(2, 16, 64, device=DEVICE, dtype=DTYPE, requires_grad=True)
@@ -698,7 +772,7 @@ def test_13_moss_child_hooks_block_patch_and_grad():
         mm_moss.situ(h_g, g_g).float().sum().backward()
         comfy.ops.INPUT_ACT_EAGER["situ"](p_g).float().sum().backward()
     assert h_g.grad is not None and g_g.grad is not None and p_g.grad is not None
-    print("[PASS] 13. MOSS TextEmbedder child hook bypass, Block.proj['o'] hook, and situ autograd verified")
+    print("[PASS] 13. MOSS child hook & post-warmup proj.forward patch, Block.proj['o'] patch, positional _forward & situ autograd verified")
 
 
 def test_14_sdxl_list_context_nca_count_and_grad():
@@ -722,7 +796,7 @@ def test_14_sdxl_list_context_nca_count_and_grad():
         assert out_list.shape == x.shape
         _ = unet(x, timesteps=t, context=ctx_tensor)
 
-    # 2. Verify n_ca counts ONLY attn2 (equals BasicTransformerBlock count, HALF of total CrossAttention count!)
+    # 2. Verify n_ca counts ONLY attn2 on standard blocks, AND counts both attn1+attn2 when disable_self_attn=True
     expected_attn2 = sum(
         1 for m in unet.modules()
         if isinstance(m, attn_mod.BasicTransformerBlock) and isinstance(getattr(m, "attn2", None), attn_mod.CrossAttention)
@@ -731,7 +805,36 @@ def test_14_sdxl_list_context_nca_count_and_grad():
     assert total_ca == 2 * expected_attn2 and expected_attn2 > 0
     assert unet._rtx3050_num_ca == expected_attn2, f"n_ca double-counted attn1: got {unet._rtx3050_num_ca}, expected {expected_attn2}"
 
-    # 3. Verify GEGLU & CrossAttention autograd under torch.enable_grad() (in_training=False)
+    unet_dsa = _init_finite(oai_mod.UNetModel(
+        image_size=16, in_channels=4, model_channels=32, out_channels=4,
+        num_res_blocks=1, channel_mult=(1, 2),
+        num_heads=2, use_spatial_transformer=True,
+        transformer_depth=[0, 1], transformer_depth_output=[0, 0, 1, 1], transformer_depth_middle=1,
+        context_dim=32, legacy=False, dtype=torch.float16, disable_self_attentions=[False, True],
+        operations=comfy.ops.disable_weight_init,
+    ).to(device=DEVICE, dtype=torch.float16).eval())
+    with torch.inference_mode():
+        _ = unet_dsa(x, timesteps=t, context=ctx_tensor)
+    expected_dsa = sum(
+        (1 if isinstance(getattr(m, "attn2", None), attn_mod.CrossAttention) else 0)
+        + (1 if getattr(m, "disable_self_attn", False) and isinstance(getattr(m, "attn1", None), attn_mod.CrossAttention) else 0)
+        for m in unet_dsa.modules() if isinstance(m, attn_mod.BasicTransformerBlock)
+    )
+    assert unet_dsa._rtx3050_num_ca == expected_dsa and expected_dsa > 0
+
+    # 3. Verify CUDA autocast transition does NOT mix FP16 cached K/V with FP32 Q!
+    ca_fp32 = _init_finite(attn_mod.CrossAttention(32, context_dim=32, heads=2, dim_head=16, operations=comfy.ops.disable_weight_init).to(device=DEVICE, dtype=torch.float32).eval())
+    x_f32 = torch.randn(1, 16, 32, device=DEVICE, dtype=torch.float32)
+    c_f32 = torch.randn(1, 8, 32, device=DEVICE, dtype=torch.float32)
+    with torch.inference_mode():
+        with torch.autocast("cuda", dtype=torch.float16):
+            out_ac = ca_fp32(x_f32, context=c_f32)
+            assert out_ac.dtype == torch.float16
+        # Now call outside autocast with exact same FP32 context tensor: must NOT crash or return FP16!
+        out_no_ac = ca_fp32(x_f32, context=c_f32)
+        assert out_no_ac.dtype == torch.float32
+
+    # 4. Verify GEGLU & CrossAttention autograd under torch.enable_grad() (in_training=False)
     geglu = _init_finite(attn_mod.GEGLU(32, 64, operations=comfy.ops.disable_weight_init).to(device=DEVICE, dtype=torch.float16).eval())
     ca = _init_finite(attn_mod.CrossAttention(32, context_dim=32, heads=2, dim_head=16, operations=comfy.ops.disable_weight_init).to(device=DEVICE, dtype=torch.float16).eval())
     for p in list(geglu.parameters()) + list(ca.parameters()):
@@ -743,7 +846,7 @@ def test_14_sdxl_list_context_nca_count_and_grad():
         ca(xg, context=cg).float().sum().backward()
     assert geglu.proj.weight.grad is not None and geglu.proj.weight.grad.abs().sum().item() > 0
     assert ca.to_k.weight.grad is not None and ca.to_k.weight.grad.abs().sum().item() > 0
-    print(f"[PASS] 14. SDXL list context, attn2-only n_ca ({unet._rtx3050_num_ca} vs {total_ca} total), and GEGLU/CA autograd verified")
+    print(f"[PASS] 14. SDXL list context, n_ca ({unet._rtx3050_num_ca} std / {unet_dsa._rtx3050_num_ca} dsa), autocast transition & GEGLU/CA autograd verified")
 
 
 def test_15_anima_nonmutation_layernorm_hooks_and_preferred_attn():
@@ -761,7 +864,7 @@ def test_15_anima_nonmutation_layernorm_hooks_and_preferred_attn():
     ctx = torch.randn(1, 8, 128, device=DEVICE, dtype=DTYPE)
 
     with torch.inference_mode():
-        # Verify caller input x is NEVER mutated on fused, non-fused, or non-Identity dropout branches
+        # 1. Verify caller input x is NEVER mutated on fused, non-fused, or non-Identity dropout branches
         for fuse_flag, drop_p in ((True, 0.0), (False, 0.0), (True, 0.1)):
             prev_fuse = config.ANIMA_FUSE_RESIDUAL
             config.ANIMA_FUSE_RESIDUAL = fuse_flag
@@ -775,7 +878,26 @@ def test_15_anima_nonmutation_layernorm_hooks_and_preferred_attn():
                 config.ANIMA_FUSE_RESIDUAL = prev_fuse
         blk.self_attn.output_dropout = nn.Identity()
 
-        # Verify LayerNorm hooks fire on Block & FinalLayer
+        # 2. Verify LayerNorm hooks & instance patches, custom mlp.activation, and compute_attention patch INDIVIDUALLY
+        base_out = blk(x.clone(), emb, ctx, transformer_options={"_rtx3050_uniform_t": True})
+
+        # Custom mlp.activation replacement (SiLU instead of GELU) must NOT silently run fixed gelu_tanh!
+        orig_act = blk.mlp.activation
+        blk.mlp.activation = nn.SiLU()
+        silu_out = blk(x.clone(), emb, ctx, transformer_options={"_rtx3050_uniform_t": True})
+        ref_silu = ORIG_P2_BLOCK(blk, x.clone(), emb, ctx)
+        blk.mlp.activation = orig_act
+        assert (silu_out - ref_silu).abs().max().item() < 0.05 and not torch.equal(base_out, silu_out), "Anima ignored replaced mlp.activation!"
+
+        # Custom Attention.compute_attention instance patch must NOT be bypassed by fused residual path!
+        ca_calls = []
+        orig_ca_fn = blk.self_attn.compute_attention
+        blk.self_attn.compute_attention = lambda *a, **kw: (ca_calls.append(1), orig_ca_fn(*a, **kw) * 1.5)[1]
+        ca_patched_out = blk(x.clone(), emb, ctx, transformer_options={"_rtx3050_uniform_t": True})
+        del blk.self_attn.__dict__["compute_attention"]
+        assert len(ca_calls) == 1 and not torch.equal(base_out, ca_patched_out), "Anima skipped custom compute_attention!"
+
+        # LayerNorm hooks & instance patch
         ln_seen = {"sa": 0, "ca": 0, "mlp": 0, "fin": 0}
         h1 = blk.layer_norm_self_attn.register_forward_hook(lambda m, i, o: ln_seen.__setitem__("sa", ln_seen["sa"] + 1))
         h2 = blk.layer_norm_cross_attn.register_forward_hook(lambda m, i, o: ln_seen.__setitem__("ca", ln_seen["ca"] + 1))
@@ -786,7 +908,7 @@ def test_15_anima_nonmutation_layernorm_hooks_and_preferred_attn():
         h1.remove(); h2.remove(); h3.remove(); h4.remove()
         assert all(v == 1 for v in ln_seen.values()), f"Anima LayerNorm hooks skipped: {ln_seen}"
 
-        # Verify checkpoint-specified preferred_attention.function is HONORED (not bypassed to SDPA!) on Anima & SDXL
+        # 3. Verify checkpoint-specified preferred_attention.function is HONORED (not bypassed to SDPA!) on Anima & SDXL
         pref_calls = []
 
         class _FakePreferredAttn(nn.Module):
@@ -799,53 +921,101 @@ def test_15_anima_nonmutation_layernorm_hooks_and_preferred_attn():
                 return attn_mod.attention_pytorch(q, k, v, heads, *args, **kwargs)
 
         fake_pref = _FakePreferredAttn()
-        # Anima Cross-Attention (Lk=8 <= 512, Lq=16 != Lk -> normally triggers hybrid SDPA)
         q_a = torch.randn(1, 16, 4, 32, device=DEVICE, dtype=DTYPE)
         k_a = torch.randn(1, 8, 4, 32, device=DEVICE, dtype=DTYPE)
         v_a = torch.randn(1, 8, 4, 32, device=DEVICE, dtype=DTYPE)
         _ = p2.torch_attention_op(q_a, k_a, v_a, preferred_attention=fake_pref)
         assert len(pref_calls) == 1, "Anima hybrid attention bypassed preferred_attention.function!"
 
-        # SDXL CrossAttention (Lk=8 <= 256 -> normally triggers hybrid SDPA)
         ca = _init_finite(attn_mod.CrossAttention(64, context_dim=64, heads=4, dim_head=16, operations=comfy.ops.disable_weight_init).to(device=DEVICE, dtype=torch.float16).eval())
         ca.comfy_attention = fake_pref
         _ = ca(torch.randn(1, 16, 64, device=DEVICE, dtype=torch.float16), context=torch.randn(1, 8, 64, device=DEVICE, dtype=torch.float16))
         assert len(pref_calls) == 2, "SDXL hybrid attention bypassed preferred_attention.function!"
-    print("[PASS] 15. Anima non-mutation, LayerNorm hooks, and Anima/SDXL preferred_attention.function verified")
+    print("[PASS] 15. Anima non-mutation, mlp.activation, compute_attention, LayerNorm hooks & preferred_attention verified")
 
 
 def test_16_hooks_unavailable_safety_and_subprocess_clean_parity():
-    # Part A: build_weight_signature returns None when autograd is enabled OR ModelPatcher hooks are not installed
+    # Part A: When autograd is enabled OR ModelPatcher hooks are NOT installed, NO cache attributes may be allocated
+    # on ANY model entry point (SDXL UNet, Anima DiT, Krea2 DiT, MOSS-Image)!
     lin = nn.Linear(16, 16).to(DEVICE)
     with torch.enable_grad():
         assert cache_utils.build_weight_signature((lin,), None) is None, "Cache signature allowed under enable_grad!"
+
+    def _has_any_cache_attr(root):
+        found = []
+        for name, m in root.named_modules():
+            for attr in cache_utils._CACHE_ATTRS:
+                if hasattr(m, attr):
+                    found.append((name, attr))
+        return found
+
     with torch.inference_mode():
         prev_installed = cache_utils._HOOKS_INSTALLED
         try:
             cache_utils._HOOKS_INSTALLED = False
-            assert cache_utils.build_weight_signature((lin,), None) is None, "Cache signature allowed without patcher hooks!"
+            assert cache_utils.build_weight_signature((lin,), None) is None
+
+            unet_nh = _init_finite(oai_mod.UNetModel(
+                image_size=16, in_channels=4, model_channels=32, out_channels=4,
+                num_res_blocks=1, channel_mult=(1, 2), num_heads=2, use_spatial_transformer=True,
+                transformer_depth=[0, 1], transformer_depth_output=[0, 0, 1, 1], transformer_depth_middle=1,
+                context_dim=32, legacy=False, dtype=torch.float16, operations=comfy.ops.disable_weight_init,
+            ).to(DEVICE, torch.float16).eval())
+            _ = unet_nh(torch.randn(1, 4, 16, 16, device=DEVICE, dtype=torch.float16), timesteps=torch.tensor([10], device=DEVICE), context=torch.randn(1, 8, 32, device=DEVICE, dtype=torch.float16))
+            assert not _has_any_cache_attr(unet_nh), f"SDXL allocated cache without patcher hooks: {_has_any_cache_attr(unet_nh)}"
+
+            anima_nh = _init_finite(p2.MiniTrainDIT(
+                max_img_h=16, max_img_w=16, max_frames=4, in_channels=16, out_channels=16,
+                patch_spatial=2, patch_temporal=1, concat_padding_mask=False, model_channels=128,
+                num_blocks=1, num_heads=4, mlp_ratio=2.0, crossattn_emb_channels=128, pos_emb_cls="rope3d",
+                use_adaln_lora=True, adaln_lora_dim=32, operations=comfy.ops.disable_weight_init,
+            ).to(DEVICE, DTYPE).eval())
+            _ = anima_nh._forward(torch.randn(1, 16, 1, 8, 8, device=DEVICE, dtype=DTYPE), torch.tensor([0.5], device=DEVICE), torch.randn(1, 8, 128, device=DEVICE, dtype=DTYPE))
+            assert not _has_any_cache_attr(anima_nh), f"Anima allocated cache without patcher hooks: {_has_any_cache_attr(anima_nh)}"
+
+            krea_nh = _init_finite(km.SingleStreamDiT(
+                patch=2, channels=4, features=128, heads=4, kvheads=2, layers=1,
+                multiplier=2, tdim=64, txtlayers=2, txtdim=64, txtheads=2, txtkvheads=2,
+                operations=comfy.ops.disable_weight_init,
+            ).to(DEVICE, DTYPE).eval())
+            _ = krea_nh(torch.randn(1, 4, 8, 8, device=DEVICE, dtype=DTYPE), torch.tensor([0.5], device=DEVICE), torch.randn(1, 6, 128, device=DEVICE, dtype=DTYPE))
+            assert not _has_any_cache_attr(krea_nh), f"Krea2 allocated cache without patcher hooks: {_has_any_cache_attr(krea_nh)}"
+
+            moss_nh = _init_finite(mm_moss.MOSSImage(
+                dim=128, ffn_dim=128, num_heads=4, num_layers=1,
+                text_dim=64, latent_channels=16, fused_qkv=True,
+                operations=comfy.ops.disable_weight_init,
+            ).to(DEVICE, DTYPE).eval())
+            _ = moss_nh(torch.randn(1, 16, 4, 4, device=DEVICE, dtype=DTYPE), torch.tensor([0.5], device=DEVICE), torch.randn(1, 6, 64, device=DEVICE, dtype=DTYPE))
+            assert not _has_any_cache_attr(moss_nh), f"MOSS allocated cache without patcher hooks: {_has_any_cache_attr(moss_nh)}"
         finally:
             cache_utils._HOOKS_INSTALLED = prev_installed
         assert cache_utils.build_weight_signature((lin,), None) is not None
 
     # Part B: True clean unpatched (RTX3050_OPT_ENABLE=0) vs patched (RTX3050_OPT_ENABLE=1) subprocess parity
-    # on Anima MiniTrainDIT, Krea2 SingleStreamDiT, and SDXL UNetModel (zero shared in-process state!)
+    # across ALL 4 models (Anima, Krea2, SDXL, MOSS-Image), comparing FULL output tensors and asserting
+    # that every patch module installed cleanly AND 2nd-pass caches actually hit!
     worker_code = r"""
-import os, sys, json, importlib.util
+import os, sys, importlib.util
 sys.argv = ["main.py", "--use-ck-attention"]
 sys.path.insert(0, os.environ["COMFY_DIR"])
-import torch, torch.nn as nn
+import torch
 import comfy.ops
 import comfy.ldm.cosmos.predict2 as p2
 import comfy.ldm.krea2.model as km
+import comfy.ldm.moss_image.model as mm_moss
 import comfy.ldm.modules.diffusionmodules.openaimodel as oai_mod
 
-if os.environ.get("RTX3050_OPT_ENABLE") == "1":
+enabled = os.environ.get("RTX3050_OPT_ENABLE") == "1"
+if enabled:
     opt_dir = os.environ["OPT_DIR"]
     spec = importlib.util.spec_from_file_location("rtx3050_comfy_opt", os.path.join(opt_dir, "__init__.py"), submodule_search_locations=[opt_dir])
     m = importlib.util.module_from_spec(spec)
     sys.modules["rtx3050_comfy_opt"] = m
     spec.loader.exec_module(m)
+    from rtx3050_comfy_opt.rtx3050_opt import anima_patch, krea2_patch, moss_patch, sdxl_patch, cache_utils
+    assert cache_utils.is_patcher_hooks_installed(), "cache_utils hooks not installed!"
+    assert anima_patch._INSTALLED and krea2_patch._INSTALLED and moss_patch._INSTALLED and sdxl_patch._INSTALLED
 
 def init_det(mod):
     torch.manual_seed(1234)
@@ -861,7 +1031,7 @@ def init_det(mod):
 
 out = {}
 with torch.inference_mode():
-    # 1. Anima MiniTrainDIT
+    # 1. Anima MiniTrainDIT (B=2)
     anima = init_det(p2.MiniTrainDIT(
         max_img_h=16, max_img_w=16, max_frames=4,
         in_channels=16, out_channels=16, patch_spatial=2, patch_temporal=1,
@@ -873,12 +1043,13 @@ with torch.inference_mode():
     xa = torch.randn(2, 16, 1, 8, 8, device="cuda", dtype=torch.bfloat16)
     ca = torch.randn(2, 8, 128, device="cuda", dtype=torch.bfloat16)
     ta = torch.tensor([0.5, 0.5], device="cuda", dtype=torch.float32)
-    # Run twice so 2nd pass exercises KV cache hit
     _ = anima._forward(xa, ta, ca)
     ya = anima._forward(xa, ta, ca).float().cpu()
-    out["anima"] = ya.flatten()[:32].tolist()
+    if enabled:
+        assert len(anima.blocks[0].cross_attn._rtx3050_kv_cache) == 1, "Anima KV cache did not populate!"
+    out["anima"] = ya
 
-    # 2. Krea2 SingleStreamDiT
+    # 2. Krea2 SingleStreamDiT (B=2)
     krea = init_det(km.SingleStreamDiT(
         patch=2, channels=4, features=128, heads=4, kvheads=2, layers=2,
         multiplier=2, tdim=64, txtlayers=2, txtdim=64, txtheads=2, txtkvheads=2,
@@ -890,9 +1061,11 @@ with torch.inference_mode():
     tk = torch.tensor([0.5, 0.5], device="cuda", dtype=torch.float32)
     _ = krea(xk, tk, ck)
     yk = krea(xk, tk, ck).float().cpu()
-    out["krea2"] = yk.flatten()[:32].tolist()
+    if enabled:
+        assert len(krea._rtx3050_txt_cache) == 1 and len(krea._rtx3050_pe_cache) == 1, "Krea2 caches did not populate!"
+    out["krea2"] = yk
 
-    # 3. SDXL UNetModel
+    # 3. SDXL UNetModel (B=2)
     sdxl = init_det(oai_mod.UNetModel(
         image_size=16, in_channels=4, model_channels=32, out_channels=4,
         num_res_blocks=1, channel_mult=(1, 2),
@@ -906,27 +1079,52 @@ with torch.inference_mode():
     ts = torch.tensor([10, 10], device="cuda")
     _ = sdxl(xs, timesteps=ts, context=cs)
     ys = sdxl(xs, timesteps=ts, context=cs).float().cpu()
-    out["sdxl"] = ys.flatten()[:32].tolist()
+    if enabled:
+        kv_cached = [m for m in sdxl.modules() if hasattr(m, "_rtx3050_kv_cache") and len(m._rtx3050_kv_cache) == 1]
+        assert len(kv_cached) == sdxl._rtx3050_num_ca and len(kv_cached) > 0, "SDXL KV caches did not populate!"
+    out["sdxl"] = ys
 
-print("PARITY_JSON:" + json.dumps(out))
+    # 4. MOSS-Image (B=1 so Block.proj['o'] residual fusion + TextEmbedder cache + RoPE cache + Triton situ all engage!)
+    moss = init_det(mm_moss.MOSSImage(
+        dim=128, ffn_dim=128, num_heads=4, num_layers=2,
+        text_dim=64, latent_channels=16, fused_qkv=True,
+        operations=comfy.ops.disable_weight_init,
+    ).to("cuda", torch.bfloat16).eval())
+    torch.manual_seed(111)
+    xm = torch.randn(1, 16, 4, 4, device="cuda", dtype=torch.bfloat16)
+    cm = torch.randn(1, 6, 64, device="cuda", dtype=torch.bfloat16)
+    tm = torch.tensor([0.5], device="cuda", dtype=torch.float32)
+    _ = moss(xm, tm, cm)
+    ym = moss(xm, tm, cm).float().cpu()
+    if enabled:
+        assert len(moss.text_embedder._rtx3050_te_cache) == 1 and len(moss._rtx3050_rope_cache) == 1, "MOSS caches did not populate!"
+    out["moss"] = ym
+
+torch.save(out, os.environ["PARITY_OUT"])
 """
-    import json
+    import tempfile
     results = {}
-    for flag in ("0", "1"):
-        env = os.environ.copy()
-        env["COMFY_DIR"] = COMFY_DIR
-        env["OPT_DIR"] = OPT_DIR
-        env["RTX3050_OPT_ENABLE"] = flag
-        proc = subprocess.run([sys.executable, "-c", worker_code], env=env, capture_output=True, text=True, check=True)
-        line = [l for l in proc.stdout.splitlines() if l.startswith("PARITY_JSON:")][-1]
-        results[flag] = json.loads(line.split("PARITY_JSON:", 1)[1])
+    with tempfile.TemporaryDirectory() as tmpd:
+        for flag in ("0", "1"):
+            out_path = os.path.join(tmpd, f"parity_{flag}.pt")
+            env = os.environ.copy()
+            env["COMFY_DIR"] = COMFY_DIR
+            env["OPT_DIR"] = OPT_DIR
+            env["RTX3050_OPT_ENABLE"] = flag
+            env["PARITY_OUT"] = out_path
+            subprocess.run([sys.executable, "-c", worker_code], env=env, capture_output=True, text=True, check=True)
+            results[flag] = torch.load(out_path, weights_only=True)
 
-    for name, tol in (("anima", 0.05), ("krea2", 0.05), ("sdxl", 0.03)):
-        a = torch.tensor(results["0"][name])
-        b = torch.tensor(results["1"][name])
+    diffs = {}
+    for name, tol in (("anima", 0.05), ("krea2", 0.05), ("sdxl", 0.03), ("moss", 0.05)):
+        a = results["0"][name]
+        b = results["1"][name]
+        assert a.shape == b.shape, f"{name} shape mismatch: {a.shape} vs {b.shape}"
+        assert torch.isfinite(a).all() and torch.isfinite(b).all(), f"{name} non-finite output!"
         diff = (a - b).abs().max().item()
-        assert diff < tol, f"Subprocess clean-vs-patched parity failed for {name}: max_diff={diff}"
-    print("[PASS] 16. Patcher-hook-absent safe bypass & subprocess clean-vs-patched parity (Anima, Krea2, SDXL) verified")
+        diffs[name] = diff
+        assert diff < tol, f"Subprocess clean-vs-patched full-tensor parity failed for {name}: max_diff={diff}"
+    print(f"[PASS] 16. Zero-leak hook-absent guard & full-tensor clean-vs-patched parity verified ({', '.join(f'{k}={v:.5f}' for k, v in diffs.items())})")
 
 
 if __name__ == "__main__":

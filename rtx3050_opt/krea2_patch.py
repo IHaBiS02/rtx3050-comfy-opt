@@ -23,7 +23,7 @@ import torch
 from einops import rearrange
 
 from . import config
-from .cache_utils import build_weight_signature, has_forward_hooks
+from .cache_utils import build_weight_signature, has_custom_forward, is_patcher_hooks_installed
 from .triton_kernels import fused_sigmoid_mul_inplace, fused_silu_mul_inplace
 
 logger = logging.getLogger("rtx3050_comfy_opt")
@@ -74,6 +74,7 @@ def install() -> bool:
     orig_attn_forward = km.Attention.forward
     orig_block_forward = km.SingleStreamBlock.forward
     orig_last_forward = km.LastLayer.forward
+    orig_process_img = km.SingleStreamDiT.process_img
     orig_dit_forward = km.SingleStreamDiT._forward
 
     def patched_attn_init(self, *args, **kwargs):
@@ -146,13 +147,16 @@ def install() -> bool:
                 total_bytes -= evicted[2]
         return out
 
-    def _fast_attn_core(self, x, freqs=None, mask=None, transformer_options={}, residual=None, residual_scale=None):
+    def _fast_attn_core(
+        self, x, freqs=None, mask=None, transformer_options={},
+        residual=None, residual_scale=None, _attn_clean: bool = False,
+    ):
         transformer_patches = transformer_options.get("patches", {})
         has_attn1_patch = "block_index" in transformer_options and "attn1_patch" in transformer_patches
         has_out_patch = "block_index" in transformer_options and "attn1_output_patch" in transformer_patches
 
         qkvg = None
-        if config.USE_COMBINED_LINEAR and hasattr(self, "combined_qkvg") and not has_forward_hooks(self):
+        if config.USE_COMBINED_LINEAR and hasattr(self, "combined_qkvg") and (_attn_clean or not has_custom_forward(self)):
             qkvg = self.combined_qkvg.forward(x)
 
         if qkvg is not None and qkvg is not NotImplemented:
@@ -172,7 +176,7 @@ def install() -> bool:
         if (
             not has_attn1_patch
             and not torch.is_grad_enabled()
-            and not has_forward_hooks(self.qknorm)
+            and (_attn_clean or not has_custom_forward(self.qknorm))
             and freqs is not None
             and q.is_cuda
             and q.dtype in (torch.float16, torch.bfloat16)
@@ -235,13 +239,18 @@ def install() -> bool:
         )
         del q_c, k_c, v_c
 
+        has_custom_attn = (
+            "optimized_attention_override" in transformer_options
+            or getattr(self.comfy_attention, "function", None) is not None
+        )
         if has_out_patch:
             extra_options = transformer_options.copy()
             for p in transformer_patches["attn1_output_patch"]:
                 out = p(out, extra_options)
             # Never mutate tensors returned by external output patches in-place
             out = out * torch.sigmoid(gate)
-        elif torch.is_grad_enabled():
+        elif has_custom_attn or torch.is_grad_enabled():
+            # Never mutate tensors returned by external attention overrides / preferred_attention in-place
             out = out * torch.sigmoid(gate)
         else:
             out = fused_sigmoid_mul_inplace(out, gate, use_triton=config.KREA2_USE_TRITON)
@@ -269,8 +278,8 @@ def install() -> bool:
             or timestep_zero_index is not None
             or not x.is_cuda
             or x.dtype not in (torch.float16, torch.bfloat16)
-            or has_forward_hooks(self.prenorm)
-            or has_forward_hooks(self.postnorm)
+            or has_custom_forward(self.prenorm)
+            or has_custom_forward(self.postnorm)
         ):
             return orig_block_forward(
                 self, x, vec, freqs, mask=mask,
@@ -281,11 +290,7 @@ def install() -> bool:
         dtype = x.dtype
         prescale, preshift, pregate, postscale, postshift, postgate = self.mod(vec)
         uniform_t = (x.shape[0] == 1) or bool(transformer_options.get("_rtx3050_uniform_t", False))
-        attn_unwrapped = (
-            not has_forward_hooks(self.attn)
-            and "forward" not in self.attn.__dict__
-            and "forward" not in self.attn.wo.__dict__
-        )
+        attn_unwrapped = not has_custom_forward(self.attn)
         fuse_attn_res = config.KREA2_FUSE_RESIDUAL and uniform_t and attn_unwrapped
 
         # 1. Fused Pre-RMSNorm + AdaLN + Attention (wo K=4096 benefits from fused residual)
@@ -300,6 +305,7 @@ def install() -> bool:
                 transformer_options=transformer_options,
                 residual=x,
                 residual_scale=pregate[0].reshape(-1).to(dtype),
+                _attn_clean=True,
             )
             del pre
         else:
@@ -320,7 +326,7 @@ def install() -> bool:
         eff_postscale = pos_s + post_ns + pos_s * post_ns
         post = ck.rms_adaln(x, eff_postscale, postshift.to(dtype), eps=self.postnorm.eps)
 
-        mlp_unwrapped = (not has_forward_hooks(self.mlp)) and ("forward" not in self.mlp.__dict__)
+        mlp_unwrapped = not has_custom_forward(self.mlp)
         if not mlp_unwrapped:
             mlp_out = self.mlp(post)
             del post
@@ -356,7 +362,7 @@ def install() -> bool:
             or torch.is_grad_enabled()
             or not x.is_cuda
             or x.dtype not in (torch.float16, torch.bfloat16)
-            or has_forward_hooks(self.norm)
+            or has_custom_forward(self.norm)
         ):
             return orig_last_forward(self, x, tvec)
         dtype = x.dtype
@@ -394,25 +400,38 @@ def install() -> bool:
         transformer_options["_rtx3050_uniform_t"] = uniform_t
 
         context = self._unpack_context(context)
-        # Patchify without allocating img_ids yet so PE cache hits skip ID creation entirely
-        img, h_, w_ = _patchify_img_only(patch, x)
+        default_process_img = (type(self).process_img is orig_process_img) and ("process_img" not in self.__dict__)
+        custom_imgpos = None
+        if default_process_img:
+            # Patchify without allocating img_ids yet so PE cache hits skip ID creation entirely
+            img, h_, w_ = _patchify_img_only(patch, x)
+        else:
+            img, custom_imgpos, h_, w_ = self.process_img(x)
         img_tokens = img.shape[1]
         timestep_zero_index = None
         ref_shapes = []
         ref_method = kwargs.get("ref_latents_method", self.default_ref_method)
         if ref_method is not None and ref_latents is not None and len(ref_latents) > 0:
             ref_tokens, ref_num_tokens = [], []
-            for ref in ref_latents:
+            ref_pos = []
+            for idx, ref in enumerate(ref_latents, 1):
                 if ref.ndim == 5:
                     rb, rc, rt, rh5, rw5 = ref.shape
                     ref = ref.reshape(rb * rt, rc, rh5, rw5)
                 ref = comfy.utils.repeat_to_batch_size(ref, bs)
-                kontext, rh_, rw_ = _patchify_img_only(patch, ref)
+                if default_process_img:
+                    kontext, rh_, rw_ = _patchify_img_only(patch, ref)
+                else:
+                    kontext, kontext_ids, rh_, rw_ = self.process_img(ref, index=idx)
+                    ref_pos.append(kontext_ids)
                 ref_tokens.append(kontext)
                 ref_num_tokens.append(kontext.shape[1])
                 ref_shapes.append((int(rh_), int(rw_)))
             img = torch.cat([img] + ref_tokens, dim=1)
             del ref_tokens
+            if custom_imgpos is not None:
+                custom_imgpos = torch.cat([custom_imgpos] + ref_pos, dim=1)
+            del ref_pos
             if ref_method == "index_timestep_zero":
                 timestep_zero_index = img_tokens
             transformer_options["reference_image_num_tokens"] = ref_num_tokens
@@ -431,6 +450,8 @@ def install() -> bool:
         has_post_input = "post_input" in patches
 
         def _make_imgpos():
+            if custom_imgpos is not None:
+                return custom_imgpos
             pos_list = [_build_img_ids(h_, w_, bs, device, index=0)]
             for idx, (rh_, rw_) in enumerate(ref_shapes, 1):
                 pos_list.append(_build_img_ids(rh_, rw_, bs, device, index=idx))
@@ -447,7 +468,12 @@ def install() -> bool:
             del txtpos, imgpos
             freqs = self.pe_embedder(pos)
             del pos
-        elif config.KREA2_CACHE_PE and not has_forward_hooks(self.pe_embedder):
+        elif (
+            default_process_img
+            and config.KREA2_CACHE_PE
+            and is_patcher_hooks_installed()
+            and not has_custom_forward(self.pe_embedder)
+        ):
             pe_key = (int(bs), int(txtlen), int(h_), int(w_), tuple(ref_shapes), str(device))
             pe_cache = getattr(self, "_rtx3050_pe_cache", None)
             if pe_cache is None:

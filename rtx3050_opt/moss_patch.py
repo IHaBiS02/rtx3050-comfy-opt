@@ -19,7 +19,7 @@ import logging
 import torch
 
 from . import config
-from .cache_utils import build_weight_signature, has_forward_hooks
+from .cache_utils import build_weight_signature, has_custom_forward, is_patcher_hooks_installed
 from .triton_kernels import fused_situ, fused_situ_packed
 
 logger = logging.getLogger("rtx3050_comfy_opt")
@@ -71,10 +71,9 @@ def install() -> bool:
             or not x.is_cuda
             or x.shape[0] != 1
             or x.dtype not in (torch.float16, torch.bfloat16)
-            or has_forward_hooks(self.proj["o"])
-            or "forward" in self.proj["o"].__dict__
-            or has_forward_hooks(self.norm1)
-            or has_forward_hooks(self.norm2)
+            or has_custom_forward(self.proj["o"])
+            or has_custom_forward(self.norm1)
+            or has_custom_forward(self.norm2)
         ):
             return orig_block_forward(self, x, mod, pe, transformer_options, ref, ref_kv, kv_out, mask)
 
@@ -99,7 +98,12 @@ def install() -> bool:
         return mm_moss.residual(x, comfy.ops.linear_input_act(self.proj["ffn_down"], y, "situ"), mod, 5, None)
 
     def fast_rope(self, h, w, text_len, device, transformer_options={}, ref_shapes=(), f_offset=0):
-        if not config.MOSS_CACHE_ROPE or comfy.model_management.in_training or torch.is_grad_enabled():
+        if (
+            not config.MOSS_CACHE_ROPE
+            or not is_patcher_hooks_installed()
+            or comfy.model_management.in_training
+            or torch.is_grad_enabled()
+        ):
             return orig_rope(self, h, w, text_len, device, transformer_options, ref_shapes, f_offset)
 
         ro = transformer_options.get("rope_options", {})
@@ -206,10 +210,21 @@ def install() -> bool:
 
         return out
 
-    def fast_moss_forward(self, x, timestep, context, transformer_options={}, **kwargs):
+    def fast_moss_forward(
+        self, x, timestep, context, transformer_options={},
+        ref_latents=[], ref_latents_method=None, ref_kv=None, context_attention_bias=None, **kwargs,
+    ):
         to = transformer_options.copy()
         to["_rtx3050_patch_uuid"] = getattr(self, "_rtx3050_patch_uuid", None)
-        return orig_moss_forward(self, x, timestep, context, transformer_options=to, **kwargs)
+        return orig_moss_forward(
+            self, x, timestep, context,
+            transformer_options=to,
+            ref_latents=ref_latents,
+            ref_latents_method=ref_latents_method,
+            ref_kv=ref_kv,
+            context_attention_bias=context_attention_bias,
+            **kwargs,
+        )
 
     if config.MOSS_USE_TRITON:
         mm_moss.situ = fast_situ

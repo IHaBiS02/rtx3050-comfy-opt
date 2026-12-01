@@ -53,6 +53,18 @@ def has_forward_hooks(mod: nn.Module) -> bool:
     return False
 
 
+def has_custom_forward(mod: nn.Module) -> bool:
+    """Return True if `mod` or any child has forward/pre-forward hooks OR an instance `.forward` patch."""
+    for sub in mod.modules():
+        if (
+            getattr(sub, "_forward_hooks", None)
+            or getattr(sub, "_forward_pre_hooks", None)
+            or ("forward" in sub.__dict__)
+        ):
+            return True
+    return False
+
+
 def clear_model_caches(root_module) -> int:
     """Drop all `_rtx3050_*` cache attributes across `root_module` and its children."""
     if root_module is None:
@@ -83,14 +95,22 @@ def build_weight_signature(modules, patch_uuid=None) -> tuple | None:
     Bypasses caching when:
       - ModelPatcher lifecycle hooks are not installed (would lack unload/LoRA invalidation),
       - autograd is enabled (`torch.is_grad_enabled()`),
-      - any module has PyTorch forward / pre-forward hooks, or
+      - any module has PyTorch forward / pre-forward hooks OR an instance `.forward` patch, or
       - an opaque third-party callable (not `LowVramPatch`) is in `weight_function`/`bias_function`.
+
+    Includes active CUDA autocast state/dtype so cached outputs never mix across autocast regimes.
     """
     if not _HOOKS_INSTALLED or torch.is_grad_enabled():
         return None
-    sig = [patch_uuid]
+    autocast_on = torch.is_autocast_enabled("cuda")
+    autocast_dtype = torch.get_autocast_dtype("cuda") if autocast_on else None
+    sig = [patch_uuid, autocast_on, autocast_dtype]
     for mod in modules:
-        if getattr(mod, "_forward_hooks", None) or getattr(mod, "_forward_pre_hooks", None):
+        if (
+            getattr(mod, "_forward_hooks", None)
+            or getattr(mod, "_forward_pre_hooks", None)
+            or ("forward" in mod.__dict__)
+        ):
             return None
         for p in mod.parameters(recurse=False):
             ver = 0 if p.is_inference() else p._version
@@ -116,8 +136,14 @@ def build_weight_signature(modules, patch_uuid=None) -> tuple | None:
     return tuple(sig)
 
 
-def resolve_pass_ctx_id(owner, ctx: torch.Tensor, max_entries: int = 2) -> int:
-    """Identify `ctx` with reverse-LRU lookup (most-recent entry checked first)."""
+def resolve_pass_ctx_id(owner, ctx: torch.Tensor, max_entries: int = 2) -> int | None:
+    """Identify `ctx` with reverse-LRU lookup (most-recent entry checked first).
+
+    Returns `None` without allocating any GPU tensors if ModelPatcher lifecycle hooks
+    are not installed.
+    """
+    if not _HOOKS_INSTALLED:
+        return None
     cache = getattr(owner, "_rtx3050_pass_ctx_cache", None)
     if cache is None:
         cache = OrderedDict()

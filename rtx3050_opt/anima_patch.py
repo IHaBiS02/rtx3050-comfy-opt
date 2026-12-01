@@ -28,7 +28,12 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from . import config
-from .cache_utils import build_weight_signature, has_forward_hooks as _has_forward_hooks, resolve_pass_ctx_id
+from .cache_utils import (
+    build_weight_signature,
+    has_custom_forward as _has_custom_forward,
+    is_patcher_hooks_installed,
+    resolve_pass_ctx_id,
+)
 
 logger = logging.getLogger("rtx3050_comfy_opt")
 _INSTALLED = False
@@ -60,6 +65,7 @@ def install() -> bool:
     ck = comfy.quant_ops.ck
     orig_attn_init = p2.Attention.__init__
     orig_compute_qkv = p2.Attention.compute_qkv
+    orig_compute_attention = p2.Attention.compute_attention
     orig_block_forward = p2.Block.forward
     orig_final_forward = p2.FinalLayer.forward
     orig_torch_attn_op = p2.torch_attention_op
@@ -130,10 +136,10 @@ def install() -> bool:
             and not comfy.model_management.in_training
             and k_input.is_cuda
             and (k_input.numel() * k_input.element_size() <= _MAX_CROSS_CTX_BYTES)
-            and not _has_forward_hooks(self.k_proj)
-            and not _has_forward_hooks(self.v_proj)
-            and not _has_forward_hooks(self.k_norm)
-            and not _has_forward_hooks(self.v_norm)
+            and not _has_custom_forward(self.k_proj)
+            and not _has_custom_forward(self.v_proj)
+            and not _has_custom_forward(self.k_norm)
+            and not _has_custom_forward(self.v_norm)
         ):
             patch_uuid = transformer_options.get("_rtx3050_patch_uuid")
             wsig = build_weight_signature((self.k_proj, self.v_proj, self.k_norm, self.v_norm), patch_uuid)
@@ -209,7 +215,7 @@ def install() -> bool:
                 return q, k, v
 
         qkv = None
-        if self.is_selfattn and not has_patch and config.USE_COMBINED_LINEAR and hasattr(self, "combined_qkv"):
+        if self.is_selfattn and not has_patch and config.USE_COMBINED_LINEAR and hasattr(self, "combined_qkv") and not _has_custom_forward(self):
             qkv = self.combined_qkv.forward(q_input)
 
         if qkv is not None and qkv is not NotImplemented:
@@ -227,7 +233,7 @@ def install() -> bool:
 
         v = self.v_norm(v)
         if self.is_selfattn and rope_emb is not None:
-            if _has_forward_hooks(self.q_norm) or _has_forward_hooks(self.k_norm):
+            if _has_custom_forward(self.q_norm) or _has_custom_forward(self.k_norm):
                 # Preserve forward hooks and hook-modified outputs on q_norm / k_norm
                 q = self.q_norm(q)
                 k = self.k_norm(k)
@@ -296,10 +302,10 @@ def install() -> bool:
             or x_B_T_H_W_D.dtype not in (torch.float16, torch.bfloat16)
             # Delegate multi-frame video with single per-batch timestep to upstream broadcast path
             or (emb_B_T_D.shape[1] != T)
-            # Preserve hooks attached to any of the block's LayerNorm modules
-            or _has_forward_hooks(self.layer_norm_self_attn)
-            or _has_forward_hooks(self.layer_norm_cross_attn)
-            or _has_forward_hooks(self.layer_norm_mlp)
+            # Preserve hooks or instance `.forward` patches attached to any of the block's LayerNorm modules
+            or _has_custom_forward(self.layer_norm_self_attn)
+            or _has_custom_forward(self.layer_norm_cross_attn)
+            or _has_custom_forward(self.layer_norm_mlp)
         ):
             return orig_block_forward(
                 self, x_B_T_H_W_D, emb_B_T_D, crossattn_emb,
@@ -344,7 +350,14 @@ def install() -> bool:
         if residual_dtype != compute_dtype:
             norm_x = norm_x.to(compute_dtype)
 
-        if base_fuse_attn and not _has_forward_hooks(self.self_attn) and "forward" not in self.self_attn.__dict__:
+        def _can_fuse_attn(attn_mod) -> bool:
+            return (
+                not _has_custom_forward(attn_mod)
+                and type(attn_mod).compute_attention is orig_compute_attention
+                and "compute_attention" not in attn_mod.__dict__
+            )
+
+        if base_fuse_attn and _can_fuse_attn(self.self_attn):
             x_flat = _run_attn_with_residual(
                 self.self_attn, norm_x, None, rope_emb_L_1_1_D, transformer_options,
                 x_flat, gate_sa[0].reshape(-1).to(residual_dtype),
@@ -370,7 +383,7 @@ def install() -> bool:
         if residual_dtype != compute_dtype:
             norm_x = norm_x.to(compute_dtype)
 
-        if base_fuse_attn and not _has_forward_hooks(self.cross_attn) and "forward" not in self.cross_attn.__dict__:
+        if base_fuse_attn and _can_fuse_attn(self.cross_attn):
             x_flat = _run_attn_with_residual(
                 self.cross_attn, norm_x, crossattn_emb, rope_emb_L_1_1_D, transformer_options,
                 x_flat, gate_ca[0].reshape(-1).to(residual_dtype),
@@ -403,7 +416,13 @@ def install() -> bool:
                 args = patch(args)
             norm_x = args["x"].reshape(B * T, N, D)
 
-        if isinstance(self.mlp, p2.GPT2FeedForward) and not _has_forward_hooks(self.mlp) and "forward" not in self.mlp.__dict__:
+        mlp_act = getattr(self.mlp, "activation", None)
+        if (
+            type(self.mlp) is p2.GPT2FeedForward
+            and not _has_custom_forward(self.mlp)
+            and type(mlp_act) is nn.GELU
+            and getattr(mlp_act, "approximate", "none") in ("none", "tanh")
+        ):
             h = self.mlp.layer1(norm_x)
             del norm_x
             if config.ANIMA_GELU_TANH_FUSE:
@@ -430,7 +449,7 @@ def install() -> bool:
             or not x_B_T_H_W_D.is_cuda
             or x_B_T_H_W_D.dtype not in (torch.float16, torch.bfloat16)
             or (emb_B_T_D.shape[1] != T)
-            or _has_forward_hooks(self.layer_norm)
+            or _has_custom_forward(self.layer_norm)
         ):
             return orig_final_forward(self, x_B_T_H_W_D, emb_B_T_D, adaln_lora_B_T_3D=adaln_lora_B_T_3D)
 
@@ -489,13 +508,16 @@ def install() -> bool:
         # Once-per-pass context verification (reverse-LRU: checks most-recent first)
         if (
             config.ANIMA_CACHE_CROSS_KV
+            and is_patcher_hooks_installed()
             and crossattn_emb is not None
             and crossattn_emb.is_cuda
             and (crossattn_emb.numel() * crossattn_emb.element_size() <= _MAX_CROSS_CTX_BYTES)
             and "attn2_patch" not in patches
         ):
-            transformer_options["_rtx3050_ctx_id"] = resolve_pass_ctx_id(self, crossattn_emb, _MAX_CROSS_KV_ENTRIES)
-            transformer_options["_rtx3050_ctx_ref"] = crossattn_emb
+            ctx_id = resolve_pass_ctx_id(self, crossattn_emb, _MAX_CROSS_KV_ENTRIES)
+            if ctx_id is not None:
+                transformer_options["_rtx3050_ctx_id"] = ctx_id
+                transformer_options["_rtx3050_ctx_ref"] = crossattn_emb
 
         block_kwargs = {
             "rope_emb_L_1_1_D": rope_emb_L_1_1_D.unsqueeze(1).unsqueeze(0),

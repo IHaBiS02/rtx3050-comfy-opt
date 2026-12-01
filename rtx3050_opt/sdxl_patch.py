@@ -27,7 +27,12 @@ import logging
 import torch
 
 from . import config
-from .cache_utils import build_weight_signature, has_forward_hooks, resolve_pass_ctx_id
+from .cache_utils import (
+    build_weight_signature,
+    has_custom_forward,
+    is_patcher_hooks_installed,
+    resolve_pass_ctx_id,
+)
 from .triton_kernels import fused_geglu_packed
 
 logger = logging.getLogger("rtx3050_comfy_opt")
@@ -56,15 +61,17 @@ def install() -> bool:
         if comfy.model_management.in_training or torch.is_grad_enabled() or not x.is_cuda:
             return orig_unet_forward(self, x, timesteps=timesteps, context=context, y=y, control=control, transformer_options=transformer_options, **kwargs)
 
-        # Count actual Cross-Attention (attn2) modules once per UNet instance for accurate budget split
-        # (counting all CrossAttention modules would double-count attn1 self-attention: 140 instead of 70)
+        # Count actual Cross-Attention modules once per UNet instance for accurate budget split:
+        # count `attn2` plus `attn1` ONLY on blocks with `disable_self_attn=True` (which receive external context).
         n_ca = getattr(self, "_rtx3050_num_ca", None)
         if n_ca is None:
-            n_ca = sum(
-                1 for m in self.modules()
-                if isinstance(m, attn_mod.BasicTransformerBlock)
-                and isinstance(getattr(m, "attn2", None), attn_mod.CrossAttention)
-            )
+            n_ca = 0
+            for m in self.modules():
+                if isinstance(m, attn_mod.BasicTransformerBlock):
+                    if isinstance(getattr(m, "attn2", None), attn_mod.CrossAttention):
+                        n_ca += 1
+                    if getattr(m, "disable_self_attn", False) and isinstance(getattr(m, "attn1", None), attn_mod.CrossAttention):
+                        n_ca += 1
             if n_ca == 0:
                 n_ca = max(1, sum(1 for m in self.modules() if isinstance(m, attn_mod.CrossAttention)))
             self._rtx3050_num_ca = n_ca
@@ -76,13 +83,16 @@ def install() -> bool:
         to["_rtx3050_num_ca"] = n_ca
         if (
             config.SDXL_CACHE_CROSS_KV
+            and is_patcher_hooks_installed()
             and isinstance(context, torch.Tensor)
             and context.is_cuda
             and (context.numel() * context.element_size() <= _MAX_CTX_BYTES)
             and not to.get("patches")
         ):
-            to["_rtx3050_ctx_id"] = resolve_pass_ctx_id(self, context, _MAX_KV_ENTRIES)
-            to["_rtx3050_ctx_ref"] = context
+            ctx_id = resolve_pass_ctx_id(self, context, _MAX_KV_ENTRIES)
+            if ctx_id is not None:
+                to["_rtx3050_ctx_id"] = ctx_id
+                to["_rtx3050_ctx_ref"] = context
 
         # Scope BOTH cudnn.benchmark and allow_fp16_accumulation inside nested try/finally
         # so even a failure while restoring allow_fp16_accumulation still restores cudnn.benchmark.
@@ -133,8 +143,8 @@ def install() -> bool:
             and context.is_cuda
             and (context.numel() * context.element_size() <= _MAX_CTX_BYTES)
             and not transformer_options.get("patches")
-            and not has_forward_hooks(self.to_k)
-            and not has_forward_hooks(self.to_v)
+            and not has_custom_forward(self.to_k)
+            and not has_custom_forward(self.to_v)
         ):
             patch_uuid = transformer_options.get("_rtx3050_patch_uuid")
             wsig = build_weight_signature((self.to_k, self.to_v), patch_uuid)
