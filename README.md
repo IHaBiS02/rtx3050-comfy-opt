@@ -30,7 +30,7 @@ ln -s /run/host/home/justpain02/distrobox/comfyui-home/rtx3050-comfy-opt \
 | `RTX3050_OPT_STORAGE` | `1` | Runtime | Pinned RAM 상한 + btrfs/컨테이너 NVMe `fast_disk` 자동 인식 |
 | `RTX3050_OPT_FORCE_FAST_DISK` | `0` | Runtime | ComfyUI 원본 `fast_storage()`가 `None`을 반환할 때 파일 크기 제한(`FAST_DISK_MIN_GB`) 없이 btrfs NVMe 판별 허용 |
 | `RTX3050_OPT_ANIMA` | `1` | Runtime | Anima / Anima-2.9B `ck.adaln` + in-place `rms_rope_split_half_` + CFG(`B=2`) Attention residual 퓨전 + 동기화 없는 Cross-Attn KV 캐시 + 하이브리드 어텐션 |
-| `RTX3050_OPT_ANIMA_CACHE_KV` | `1` | Runtime | Anima / Anima-2.9B Cross-Attention `(k, v)` 동기화 없는(패스당 1회 검증) 비트 완전 일치 LRU 캐시 |
+| `RTX3050_OPT_ANIMA_CACHE_KV` | `1` | Runtime | Anima / Anima-2.9B Cross-Attention `(k, v)` 역순 LRU 캐시 (진입 시 최대 1~2회 검증, 40블록 O(1) 조회) |
 | `RTX3050_OPT_ANIMA_HYBRID_ATTN` | `1` | Runtime | Anima / Anima-2.9B Cross-Attention(`Lk <= 512`)을 FlashAttention-2 SDPA로 분기 (`1.08~1.33×` 가속 + 정밀도 상승) |
 | `RTX3050_OPT_ANIMA_GELU_TANH` | `1` | Runtime | Anima MLP `layer2` (`K=8192`)에 `gelu_tanh`를 INT8 ConvRot 양자화기에 융합 + `addcmul_` (`0` 설정 시 exact `erf` GELU) |
 | `RTX3050_OPT_KREA2` | `1` | Runtime | Krea2 `txtfusion+txtmlp`(`794 MB`)/`pe_embedder` 캐시 + `ck.rms_adaln` + `ck.rms_rope_` + 네이티브 GQA + Triton SwiGLU/Gate + `attn.wo` CFG(`B=2`) residual 퓨전 |

@@ -4,9 +4,9 @@ Optimizations applied transparently without modifying ComfyUI source files:
   1. Fused CUDA `comfy_kitchen.adaln` replacing naive `LayerNorm(x) * (1 + scale) + shift`.
   2. Fused CUDA in-place `rms_rope_split_half_` / `rms_rope_split_half1_`.
   3. Sync-free bit-exact Cross-Attention KV LRU cache:
-     - Verifies `context` ONCE at `MiniTrainDIT._forward` entry (reverse-LRU, most-recent
-       checked first), then O(1) lookup across all blocks with `ModelPatcher.patches_uuid`
-       tracking, opaque-hook bypass, model-level VRAM byte budget (32 MiB), and offload cleanup.
+     - Verifies `context` at `MiniTrainDIT._forward` entry (reverse-LRU, most-recent checked
+       first), then O(1) lookup across all blocks with `ModelPatcher.patches_uuid` + hook
+       generation tracking, opaque-hook bypass, 384 MiB KV VRAM budget, and offload cleanup.
   4. Hybrid Attention dispatch:
      - Routes Cross-Attention (`Lk <= 512`) to PyTorch FlashAttention-2 SDPA (1.08x-1.33x
        faster than `ck_int8` and higher precision).
@@ -144,7 +144,7 @@ def install() -> bool:
                     self._rtx3050_kv_cache = cache
                     self._rtx3050_kv_wsig = wsig
 
-                # Enforce per-block share of model-level 32 MiB KV cache budget
+                # Enforce per-block share of model-level 384 MiB KV cache budget
                 n_blocks = max(1, int(transformer_options.get("_rtx3050_num_blocks", 40)))
                 per_block_budget = _MAX_KV_VRAM_BYTES // n_blocks
 
@@ -225,12 +225,20 @@ def install() -> bool:
         if self.is_selfattn and rope_emb is not None:
             q_scale, _, q_offload_stream = comfy.ops.cast_bias_weight(self.q_norm, q, offloadable=True)
             k_scale, _, k_offload_stream = comfy.ops.cast_bias_weight(self.k_norm, k, offloadable=True)
-            if not comfy.model_management.in_training:
+            can_inplace_rope = (
+                not comfy.model_management.in_training
+                and not torch.is_grad_enabled()
+                and not q.requires_grad
+                and not k.requires_grad
+            )
+            if can_inplace_rope:
+                qs_in = q_scale.detach()
+                ks_in = k_scale.detach()
                 if is_split:
-                    q = ck.rms_rope_split_half1_(q, rope_emb, q_scale, self.q_norm.eps)
-                    k = ck.rms_rope_split_half1_(k, rope_emb, k_scale, self.k_norm.eps)
+                    q = ck.rms_rope_split_half1_(q, rope_emb.detach(), qs_in, self.q_norm.eps)
+                    k = ck.rms_rope_split_half1_(k, rope_emb.detach(), ks_in, self.k_norm.eps)
                 elif q.is_contiguous() and k.is_contiguous():
-                    q, k = ck.rms_rope_split_half_(q, k, rope_emb, q_scale, k_scale, self.q_norm.eps)
+                    q, k = ck.rms_rope_split_half_(q, k, rope_emb.detach(), qs_in, ks_in, self.q_norm.eps)
                 else:
                     q, k = ck.rms_rope_split_half(q, k, rope_emb, q_scale, k_scale, self.q_norm.eps)
             else:
@@ -320,7 +328,7 @@ def install() -> bool:
         if residual_dtype != compute_dtype:
             norm_x = norm_x.to(compute_dtype)
 
-        if base_fuse_attn and not _has_forward_hooks(self.self_attn):
+        if base_fuse_attn and not _has_forward_hooks(self.self_attn) and not _has_forward_hooks(self.self_attn.output_proj):
             x_flat = _run_attn_with_residual(
                 self.self_attn, norm_x, None, rope_emb_L_1_1_D, transformer_options,
                 x_flat, gate_sa[0].reshape(-1).to(residual_dtype),
@@ -345,7 +353,7 @@ def install() -> bool:
         if residual_dtype != compute_dtype:
             norm_x = norm_x.to(compute_dtype)
 
-        if base_fuse_attn and not _has_forward_hooks(self.cross_attn):
+        if base_fuse_attn and not _has_forward_hooks(self.cross_attn) and not _has_forward_hooks(self.cross_attn.output_proj):
             x_flat = _run_attn_with_residual(
                 self.cross_attn, norm_x, crossattn_emb, rope_emb_L_1_1_D, transformer_options,
                 x_flat, gate_ca[0].reshape(-1).to(residual_dtype),
@@ -378,7 +386,12 @@ def install() -> bool:
                 args = patch(args)
             norm_x = args["x"].reshape(B * T, N, D)
 
-        if isinstance(self.mlp, p2.GPT2FeedForward) and not _has_forward_hooks(self.mlp):
+        if (
+            isinstance(self.mlp, p2.GPT2FeedForward)
+            and not _has_forward_hooks(self.mlp)
+            and not _has_forward_hooks(self.mlp.layer1)
+            and not _has_forward_hooks(self.mlp.layer2)
+        ):
             h = self.mlp.layer1(norm_x)
             del norm_x
             if config.ANIMA_GELU_TANH_FUSE:
@@ -389,7 +402,8 @@ def install() -> bool:
             x_flat = x_flat.addcmul_(res_mlp.to(residual_dtype), gate_mlp.reshape(B * T, 1, D).to(residual_dtype))
             del res_mlp
         else:
-            res_mlp = self.mlp(norm_x)
+            # Preserve exact upstream 5D [B, T, H, W, D] input shape when MLP or child hooks exist
+            res_mlp = self.mlp(norm_x.view(B, T, H, W, D)).reshape(B * T, N, D)
             del norm_x
             x_flat = x_flat.addcmul_(res_mlp.to(residual_dtype), gate_mlp.reshape(B * T, 1, D).to(residual_dtype))
             del res_mlp

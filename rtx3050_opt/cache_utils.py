@@ -2,12 +2,13 @@
 
 Ensures that all GPU tensor caches created by `rtx3050_comfy_opt` (KV caches,
 TextEmbedder/txtfusion caches, RoPE/PE caches):
-  1. Track ComfyUI's `ModelPatcher.patches_uuid` (catching `LoRA A -> B -> A`,
-     in-place weight updates, and strength changes even under `torch.inference_mode()`).
+  1. Track ComfyUI's `ModelPatcher.patches_uuid` AND a monotonic hook generation
+     counter bumped on `patch_hooks` / `unpatch_hooks` / `restore_hook_patches`
+     (catching in-place `prev.data.copy_(value)` weight hook swaps under the same UUID!).
   2. Automatically bypass caching whenever an opaque non-LowVramPatch dynamic hook
      is attached to `weight_function` / `bias_function`.
-  3. Clear all GPU cache tensors whenever a model is unloaded (`unpatch_model(...,
-     unpatch_weights=True)`) so offloaded models never leak VRAM on 4GB GPUs.
+  3. Clear all GPU cache tensors on BOTH full unload (`unpatch_model(..., unpatch_weights=True)`)
+     AND partial VRAM offload (`partially_unload(...)`) so 4GB GPUs never leak cached VRAM.
   4. Provide reverse-LRU lookup (checking the most-recently-used entry first).
 """
 
@@ -118,27 +119,48 @@ def resolve_pass_ctx_id(owner, ctx: torch.Tensor, max_entries: int = 2) -> int:
     return cid
 
 
+def _get_dm(patcher):
+    model = getattr(patcher, "model", None)
+    return getattr(model, "diffusion_model", None) if model is not None else None
+
+
+def _invalidate_for_hook_change(patcher):
+    """Bump monotonic hook generation and wipe caches (catches `.data.copy_` hook swaps)."""
+    dm = _get_dm(patcher)
+    if dm is None:
+        return
+    gen = getattr(dm, "_rtx3050_hook_gen", 0) + 1
+    dm._rtx3050_hook_gen = gen
+    clear_model_caches(dm)
+    dm._rtx3050_patch_uuid = (id(patcher), getattr(patcher, "patches_uuid", None), gen)
+
+
+def _stamp_patch_uuid(patcher):
+    dm = _get_dm(patcher)
+    if dm is None:
+        return
+    gen = getattr(dm, "_rtx3050_hook_gen", 0)
+    new_uuid = (id(patcher), getattr(patcher, "patches_uuid", None), gen)
+    prev_uuid = getattr(dm, "_rtx3050_patch_uuid", None)
+    if prev_uuid is not None and prev_uuid != new_uuid:
+        clear_model_caches(dm)
+    dm._rtx3050_patch_uuid = new_uuid
+
+
 def install_patcher_hooks() -> bool:
-    """Hook ModelPatcher load/unload so LoRA UUIDs stay fresh and unload frees caches."""
+    """Hook ModelPatcher load/unload/partial-unload/hook-swap lifecycle methods."""
     global _HOOKS_INSTALLED
     if _HOOKS_INSTALLED:
         return True
 
     import comfy.model_patcher as mp
 
-    def _stamp_patch_uuid(patcher):
-        model = getattr(patcher, "model", None)
-        dm = getattr(model, "diffusion_model", None) if model is not None else None
-        if dm is None:
-            return
-        new_uuid = (id(patcher), getattr(patcher, "patches_uuid", None))
-        prev_uuid = getattr(dm, "_rtx3050_patch_uuid", None)
-        if prev_uuid is not None and prev_uuid != new_uuid:
-            clear_model_caches(dm)
-        dm._rtx3050_patch_uuid = new_uuid
-
     orig_patch_model = mp.ModelPatcher.patch_model
     orig_unpatch_model = mp.ModelPatcher.unpatch_model
+    orig_partially_unload = mp.ModelPatcher.partially_unload
+    orig_patch_hooks = mp.ModelPatcher.patch_hooks
+    orig_unpatch_hooks = mp.ModelPatcher.unpatch_hooks
+    orig_restore_hook_patches = mp.ModelPatcher.restore_hook_patches
 
     def wrapped_patch_model(self, *args, **kwargs):
         res = orig_patch_model(self, *args, **kwargs)
@@ -147,21 +169,47 @@ def install_patcher_hooks() -> bool:
 
     def wrapped_unpatch_model(self, device_to=None, unpatch_weights=True):
         if unpatch_weights:
-            model = getattr(self, "model", None)
-            dm = getattr(model, "diffusion_model", None) if model is not None else None
+            dm = _get_dm(self)
             if dm is not None:
                 clear_model_caches(dm)
                 dm._rtx3050_patch_uuid = None
         return orig_unpatch_model(self, device_to=device_to, unpatch_weights=unpatch_weights)
 
+    def wrapped_partially_unload(self, *args, **kwargs):
+        dm = _get_dm(self)
+        if dm is not None:
+            clear_model_caches(dm)
+        return orig_partially_unload(self, *args, **kwargs)
+
+    def wrapped_patch_hooks(self, *args, **kwargs):
+        res = orig_patch_hooks(self, *args, **kwargs)
+        _invalidate_for_hook_change(self)
+        return res
+
+    def wrapped_unpatch_hooks(self, *args, **kwargs):
+        res = orig_unpatch_hooks(self, *args, **kwargs)
+        _invalidate_for_hook_change(self)
+        return res
+
+    def wrapped_restore_hook_patches(self, *args, **kwargs):
+        res = orig_restore_hook_patches(self, *args, **kwargs)
+        _invalidate_for_hook_change(self)
+        return res
+
     mp.ModelPatcher.patch_model = wrapped_patch_model
     mp.ModelPatcher.unpatch_model = wrapped_unpatch_model
+    mp.ModelPatcher.partially_unload = wrapped_partially_unload
+    mp.ModelPatcher.patch_hooks = wrapped_patch_hooks
+    mp.ModelPatcher.unpatch_hooks = wrapped_unpatch_hooks
+    mp.ModelPatcher.restore_hook_patches = wrapped_restore_hook_patches
 
     # DynamicVRAM subclass (ModelPatcherDynamic in ComfyUI 0.44+)
     dyn_cls = getattr(mp, "ModelPatcherDynamic", None)
     if dyn_cls is not None:
         orig_dyn_load = dyn_cls.partially_load
         orig_dyn_unpatch = dyn_cls.unpatch_model
+        orig_dyn_partial_unload = dyn_cls.partially_unload
+        orig_dyn_unpatch_hooks = dyn_cls.unpatch_hooks
 
         def wrapped_dyn_load(self, *args, **kwargs):
             res = orig_dyn_load(self, *args, **kwargs)
@@ -170,15 +218,27 @@ def install_patcher_hooks() -> bool:
 
         def wrapped_dyn_unpatch(self, device_to=None, unpatch_weights=True):
             if unpatch_weights:
-                model = getattr(self, "model", None)
-                dm = getattr(model, "diffusion_model", None) if model is not None else None
+                dm = _get_dm(self)
                 if dm is not None:
                     clear_model_caches(dm)
                     dm._rtx3050_patch_uuid = None
             return orig_dyn_unpatch(self, device_to=device_to, unpatch_weights=unpatch_weights)
 
+        def wrapped_dyn_partial_unload(self, *args, **kwargs):
+            dm = _get_dm(self)
+            if dm is not None:
+                clear_model_caches(dm)
+            return orig_dyn_partial_unload(self, *args, **kwargs)
+
+        def wrapped_dyn_unpatch_hooks(self, *args, **kwargs):
+            res = orig_dyn_unpatch_hooks(self, *args, **kwargs)
+            _invalidate_for_hook_change(self)
+            return res
+
         dyn_cls.partially_load = wrapped_dyn_load
         dyn_cls.unpatch_model = wrapped_dyn_unpatch
+        dyn_cls.partially_unload = wrapped_dyn_partial_unload
+        dyn_cls.unpatch_hooks = wrapped_dyn_unpatch_hooks
 
     _HOOKS_INSTALLED = True
     return True

@@ -179,13 +179,16 @@ def install() -> bool:
             q_blhd = q.view(B, L, self.heads, self.headdim)
             k_blhd = k.view(B, L, self.kvheads, self.headdim)
             freqs_bl1 = freqs.reshape(freqs.shape[0], freqs.shape[2], 1, freqs.shape[3], freqs.shape[4], freqs.shape[5])
-            qs = comfy.model_management.cast_to(self.qknorm.qnorm.scale, dtype=q.dtype, device=q.device) + 1.0
-            ks = comfy.model_management.cast_to(self.qknorm.knorm.scale, dtype=k.dtype, device=k.device) + 1.0
-            if is_split:
-                q_blhd = ck.rms_rope1_(q_blhd, freqs_bl1, qs, epsilon=self.qknorm.qnorm.eps)
-                k_blhd = ck.rms_rope1_(k_blhd, freqs_bl1, ks, epsilon=self.qknorm.knorm.eps)
+            qs = (comfy.model_management.cast_to(self.qknorm.qnorm.scale, dtype=q.dtype, device=q.device) + 1.0).detach()
+            ks = (comfy.model_management.cast_to(self.qknorm.knorm.scale, dtype=k.dtype, device=k.device) + 1.0).detach()
+            can_inplace = not torch.is_grad_enabled() and not q_blhd.requires_grad and not k_blhd.requires_grad
+            if can_inplace and is_split:
+                q_blhd = ck.rms_rope1_(q_blhd, freqs_bl1.detach(), qs, epsilon=self.qknorm.qnorm.eps)
+                k_blhd = ck.rms_rope1_(k_blhd, freqs_bl1.detach(), ks, epsilon=self.qknorm.knorm.eps)
+            elif can_inplace:
+                q_blhd, k_blhd = ck.rms_rope_(q_blhd, k_blhd, freqs_bl1.detach(), qs, ks, epsilon=self.qknorm.qnorm.eps)
             else:
-                q_blhd, k_blhd = ck.rms_rope_(q_blhd, k_blhd, freqs_bl1, qs, ks, epsilon=self.qknorm.qnorm.eps)
+                q_blhd, k_blhd = ck.rms_rope(q_blhd, k_blhd, freqs_bl1, qs, ks, epsilon=self.qknorm.qnorm.eps)
             q = q_blhd.transpose(1, 2)
             k = k_blhd.transpose(1, 2)
             v = v.view(B, L, self.kvheads, self.headdim).transpose(1, 2)

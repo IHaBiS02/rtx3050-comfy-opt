@@ -16,9 +16,10 @@ Applies transparently to `comfy.ldm.modules.diffusionmodules.openaimodel.UNetMod
        1.20x faster than SDPA) and immediately drops local `q, k, v` references after wrapping
        in `AttentionTensorContainer` for lower peak VRAM.
   5. Sync-free exact Cross-Attention (`attn2`) KV reverse-LRU cache across steps:
-     - Verifies `context` ONCE at `UNetModel.forward` entry (reverse-LRU, most-recent first),
-       tracks `ModelPatcher.patches_uuid`, bypasses opaque dynamic hooks, enforces a 32 MiB
-       model-level KV VRAM budget, and clears all cached tensors on model offload.
+     - Verifies `context` at `UNetModel.forward` entry (reverse-LRU, most-recent first),
+       tracks `ModelPatcher.patches_uuid` + hook generation, bypasses opaque dynamic hooks,
+       enforces a 128 MiB model-level KV VRAM budget divided by the actual CrossAttention
+       count, and clears all cached tensors on full or partial model offload.
 """
 
 from collections import OrderedDict
@@ -55,9 +56,16 @@ def install() -> bool:
         if comfy.model_management.in_training or not x.is_cuda:
             return orig_unet_forward(self, x, timesteps=timesteps, context=context, y=y, control=control, transformer_options=transformer_options, **kwargs)
 
-        # Once-per-pass context verification (reverse-LRU: 1 check instead of 70)
+        # Count actual CrossAttention modules once per UNet instance for accurate budget split
+        n_ca = getattr(self, "_rtx3050_num_ca", None)
+        if n_ca is None:
+            n_ca = max(1, sum(1 for m in self.modules() if isinstance(m, attn_mod.CrossAttention)))
+            self._rtx3050_num_ca = n_ca
+
+        # Reverse-LRU context verification at UNetModel.forward entry
         to = transformer_options.copy()
         to["_rtx3050_patch_uuid"] = getattr(self, "_rtx3050_patch_uuid", None)
+        to["_rtx3050_num_ca"] = n_ca
         if (
             config.SDXL_CACHE_CROSS_KV
             and context is not None
@@ -68,17 +76,18 @@ def install() -> bool:
             to["_rtx3050_ctx_id"] = resolve_pass_ctx_id(self, context, _MAX_KV_ENTRIES)
             to["_rtx3050_ctx_ref"] = context
 
-        # Scope BOTH cudnn.benchmark and allow_fp16_accumulation cleanly with try/finally
+        # Scope BOTH cudnn.benchmark and allow_fp16_accumulation inside try/finally
+        # (protects against exceptions thrown by either setter during sequential execution)
         prev_cudnn = torch.backends.cudnn.benchmark
         set_cudnn = config.SDXL_CUDNN_BENCHMARK and not prev_cudnn
         prev_acc = getattr(torch.backends.cuda.matmul, "allow_fp16_accumulation", False)
         set_acc = config.SDXL_SCOPED_FP16_ACC and x.dtype == torch.float16 and not prev_acc
 
-        if set_cudnn:
-            torch.backends.cudnn.benchmark = True
-        if set_acc:
-            torch.backends.cuda.matmul.allow_fp16_accumulation = True
         try:
+            if set_cudnn:
+                torch.backends.cudnn.benchmark = True
+            if set_acc:
+                torch.backends.cuda.matmul.allow_fp16_accumulation = True
             return orig_unet_forward(self, x, timesteps=timesteps, context=context, y=y, control=control, transformer_options=to, **kwargs)
         finally:
             if set_acc:
@@ -120,8 +129,9 @@ def install() -> bool:
                     self._rtx3050_kv_cache = cache
                     self._rtx3050_kv_wsig = wsig
 
-                # Per-block share of 32 MiB model-level KV budget (~70 blocks in SDXL)
-                per_block_budget = _MAX_KV_VRAM_BYTES // 70
+                # Per-block share of 128 MiB model-level KV budget using actual CrossAttention count
+                n_ca = max(1, int(transformer_options.get("_rtx3050_num_ca", 70)))
+                per_block_budget = _MAX_KV_VRAM_BYTES // n_ca
 
                 ctx_id = transformer_options.get("_rtx3050_ctx_id")
                 ctx_ref = transformer_options.get("_rtx3050_ctx_ref")

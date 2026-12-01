@@ -1,17 +1,19 @@
-"""Comprehensive regression test suite covering all edge cases identified in code review.
+"""Comprehensive regression test suite covering all edge cases identified in Codex audits.
 
 Tests (on real CUDA GPU + real ComfyUI modules):
   1. Anima Block with non-Identity `output_dropout` (dropout=0.1, eval mode): residual preserved.
   2. Anima Block & FinalLayer with multi-frame video (`T=4, B=2`, single timestep per batch).
-  3. Anima forward hook preservation on `self_attn` / `cross_attn`.
-  4. Anima `B=2` with identical vs distinct per-sample timesteps.
-  5. LoRA A -> B -> A UUID invalidation, opaque `weight_function` cache bypass, and unload cleanup.
+  3. Anima forward hooks on `self_attn`, child `output_proj`, and `mlp` (5D `[B,T,H,W,D]` shape + return propagation).
+  4. Anima `MiniTrainDIT._forward` entry auto-detecting `B=2` identical vs distinct timesteps.
+  5. LoRA A -> B -> A round-trip, same-UUID `patch_hooks()` / `unpatch_hooks()` (`.data.copy_`),
+     opaque `weight_function` bypass, `partially_unload` & `unpatch_model` cleanup, and byte-budget eviction.
   6. Krea2 `optimized_attention_override` (text cache bypass + GQA fallback), `attn1_output_patch`
-     non-mutation, and PE cache hit exactness.
+     non-mutation, and PE cache hit vs uncached baseline on odd sizes & multi/varying `ref_latents`.
   7. MOSS-Image `optimized_attention_override` text cache bypass.
-  8. SDXL scoped `cudnn.benchmark` and `allow_fp16_accumulation` restoration.
+  8. SDXL scoped `cudnn.benchmark` & `allow_fp16_accumulation`: normal, already-True, and setter-exception recovery.
   9. `storage_patch._resolve_mount_source` nested NFS/FUSE under NVMe root.
- 10. `RTX3050RegionalCompile` branch isolation via `object_patches` and `(mode, dynamic)` keying.
+ 10. `RTX3050RegionalCompile` branch isolation + preserving distinct pre-existing `object_patches` (apply -> call -> unpatch).
+ 11. Triton JIT failure runtime fallback numerical parity with PyTorch.
 """
 
 import io
@@ -30,6 +32,7 @@ import torch
 import torch.nn as nn
 
 import comfy.ops
+import comfy.hooks
 import comfy.ldm.cosmos.predict2 as p2
 import comfy.ldm.krea2.model as km
 import comfy.ldm.moss_image.model as mm_moss
@@ -41,9 +44,6 @@ import comfy.model_patcher as mp
 ORIG_P2_BLOCK = p2.Block.forward
 ORIG_P2_FINAL = p2.FinalLayer.forward
 ORIG_P2_DIT = p2.MiniTrainDIT._forward
-ORIG_KREA2_BLOCK = km.SingleStreamBlock.forward
-ORIG_KREA2_DIT = km.SingleStreamDiT._forward
-ORIG_MOSS_TE = mm_moss.TextEmbedder.forward
 
 # Install extension
 spec = importlib.util.spec_from_file_location(
@@ -55,7 +55,7 @@ ext_mod = importlib.util.module_from_spec(spec)
 sys.modules["rtx3050_comfy_opt"] = ext_mod
 spec.loader.exec_module(ext_mod)
 
-from rtx3050_comfy_opt.rtx3050_opt import cache_utils, nodes, storage_patch
+from rtx3050_comfy_opt.rtx3050_opt import config, nodes, storage_patch, triton_kernels
 
 DEVICE = "cuda"
 DTYPE = torch.bfloat16
@@ -82,7 +82,6 @@ def test_1_anima_nonzero_dropout():
     ).to(device=DEVICE, dtype=DTYPE).eval())
     blk.self_attn.output_dropout = nn.Dropout(0.1).eval()
     blk.cross_attn.output_dropout = nn.Dropout(0.1).eval()
-    assert isinstance(blk.self_attn.output_dropout, nn.Dropout)
 
     x = torch.randn(1, 1, 4, 4, 128, device=DEVICE, dtype=DTYPE)
     emb = torch.randn(1, 1, 128, device=DEVICE, dtype=DTYPE)
@@ -108,7 +107,6 @@ def test_2_anima_multiframe_video():
         operations=comfy.ops.disable_weight_init,
     ).to(device=DEVICE, dtype=DTYPE).eval())
 
-    # Multi-frame video T=4, B=2 with single per-batch timestep emb [B, 1, D]
     x = torch.randn(2, 4, 4, 4, 128, device=DEVICE, dtype=DTYPE)
     emb = torch.randn(2, 1, 128, device=DEVICE, dtype=DTYPE)
     ctx = torch.randn(2, 8, 128, device=DEVICE, dtype=DTYPE)
@@ -122,49 +120,65 @@ def test_2_anima_multiframe_video():
     print("[PASS] 2. Anima multi-frame video (T=4, B=2, emb T=1) broadcast matches upstream exactly")
 
 
-def test_3_anima_forward_hooks():
+def test_3_anima_forward_hooks_full():
     blk = _init_finite(p2.Block(
         x_dim=128, context_dim=128, num_heads=4, mlp_ratio=2.0,
         use_adaln_lora=False, operations=comfy.ops.disable_weight_init,
     ).to(device=DEVICE, dtype=DTYPE).eval())
-    fired = []
-    h = blk.self_attn.register_forward_hook(lambda m, inp, out: fired.append(out.shape))
+
+    seen = {"sa": 0, "proj": 0, "mlp_ndim": None}
+    h1 = blk.self_attn.register_forward_hook(lambda m, inp, out: seen.__setitem__("sa", seen["sa"] + 1))
+    h2 = blk.cross_attn.output_proj.register_forward_hook(lambda m, inp, out: seen.__setitem__("proj", seen["proj"] + 1))
+
+    def mlp_hook(m, inp, out):
+        seen["mlp_ndim"] = inp[0].ndim
+        return out * 2.0  # verify hook return value actually propagates
+
+    h3 = blk.mlp.register_forward_hook(mlp_hook)
+
     x = torch.randn(1, 1, 4, 4, 128, device=DEVICE, dtype=DTYPE)
     emb = torch.randn(1, 1, 128, device=DEVICE, dtype=DTYPE)
     ctx = torch.randn(1, 8, 128, device=DEVICE, dtype=DTYPE)
     with torch.inference_mode():
-        _ = blk(x, emb, ctx, transformer_options={"_rtx3050_uniform_t": True})
-    h.remove()
-    assert len(fired) == 1, f"Forward hook did not fire! {fired}"
-    print("[PASS] 3. Anima forward hook preserved on self_attn")
+        out_hooked = blk(x.clone(), emb, ctx, transformer_options={"_rtx3050_uniform_t": True})
+        h3.remove()
+        out_plain = blk(x.clone(), emb, ctx, transformer_options={"_rtx3050_uniform_t": True})
+    h1.remove()
+    h2.remove()
+
+    assert seen["sa"] == 2 and seen["proj"] == 2, f"Hooks missed: {seen}"
+    assert seen["mlp_ndim"] == 5, f"MLP hook received {seen['mlp_ndim']}D instead of upstream 5D!"
+    assert not torch.equal(out_hooked, out_plain), "MLP hook modified return value did not propagate!"
+    print("[PASS] 3. Anima self_attn, child output_proj, and 5D MLP hooks + return propagation verified")
 
 
-def test_4_anima_b2_same_and_diff_timesteps():
-    blk = _init_finite(p2.Block(
-        x_dim=128, context_dim=128, num_heads=4, mlp_ratio=2.0,
-        use_adaln_lora=False, operations=comfy.ops.disable_weight_init,
+def test_4_anima_dit_entry_b2_same_and_diff_timesteps():
+    dit = _init_finite(p2.MiniTrainDIT(
+        max_img_h=16, max_img_w=16, max_frames=4,
+        in_channels=16, out_channels=16, patch_spatial=2, patch_temporal=1,
+        concat_padding_mask=False, model_channels=128, num_blocks=2, num_heads=4,
+        mlp_ratio=2.0, crossattn_emb_channels=128, pos_emb_cls="rope3d",
+        use_adaln_lora=True, adaln_lora_dim=32,
+        operations=comfy.ops.disable_weight_init,
     ).to(device=DEVICE, dtype=DTYPE).eval())
-    x = torch.randn(2, 1, 4, 4, 128, device=DEVICE, dtype=DTYPE)
-    ctx = torch.randn(2, 8, 128, device=DEVICE, dtype=DTYPE)
 
-    # Case A: identical timesteps across batch (CFG)
-    e0 = torch.randn(1, 1, 128, device=DEVICE, dtype=DTYPE)
-    emb_same = torch.cat([e0, e0], dim=0)
-    # Case B: different timesteps across batch
-    emb_diff = torch.randn(2, 1, 128, device=DEVICE, dtype=DTYPE)
+    x = torch.randn(2, 16, 1, 8, 8, device=DEVICE, dtype=DTYPE)
+    ctx = torch.randn(2, 8, 128, device=DEVICE, dtype=DTYPE)
+    ts_same = torch.tensor([0.5, 0.5], device=DEVICE, dtype=torch.float32)
+    ts_diff = torch.tensor([0.2, 0.8], device=DEVICE, dtype=torch.float32)
 
     with torch.inference_mode():
-        ref_same = ORIG_P2_BLOCK(blk, x.clone(), emb_same, ctx)
-        got_same = blk(x.clone(), emb_same, ctx, transformer_options={"_rtx3050_uniform_t": True})
-        ref_diff = ORIG_P2_BLOCK(blk, x.clone(), emb_diff, ctx)
-        got_diff = blk(x.clone(), emb_diff, ctx, transformer_options={"_rtx3050_uniform_t": False})
+        ref_same = ORIG_P2_DIT(dit, x.clone(), ts_same, ctx)
+        got_same = dit._forward(x.clone(), ts_same, ctx)
+        ref_diff = ORIG_P2_DIT(dit, x.clone(), ts_diff, ctx)
+        got_diff = dit._forward(x.clone(), ts_diff, ctx)
     d_same = (ref_same - got_same).abs().max().item()
     d_diff = (ref_diff - got_diff).abs().max().item()
     assert d_same < 0.05 and d_diff < 0.05, (d_same, d_diff)
-    print(f"[PASS] 4. Anima B=2 same-t ({d_same:.5f}) & diff-t ({d_diff:.5f}) both match upstream")
+    print(f"[PASS] 4. Anima MiniTrainDIT._forward B=2 auto same-t ({d_same:.5f}) & diff-t ({d_diff:.5f}) verified")
 
 
-def test_5_cache_lora_uuid_opaque_hook_and_unload():
+def test_5_lora_aba_hooks_partial_unload_and_budget():
     class DummyDM(nn.Module):
         def __init__(self):
             super().__init__()
@@ -180,86 +194,142 @@ def test_5_cache_lora_uuid_opaque_hook_and_unload():
     x = torch.randn(1, 16, 64, device=DEVICE, dtype=torch.float16)
     ctx = torch.randn(1, 8, 64, device=DEVICE, dtype=torch.float16)
 
-    # Simulate LoRA A -> B -> A via patches_uuid + weight mutation under inference_mode
+    def run_uncached(to):
+        prev = config.SDXL_CACHE_CROSS_KV
+        config.SDXL_CACHE_CROSS_KV = False
+        try:
+            return base.diffusion_model.ca(x, ctx, transformer_options=to)
+        finally:
+            config.SDXL_CACHE_CROSS_KV = prev
+
     with torch.inference_mode():
-        patcher.patches_uuid = uuid.uuid4()
-        patcher.patch_model(device_to=torch.device(DEVICE))
-        to_a = {"_rtx3050_patch_uuid": base.diffusion_model._rtx3050_patch_uuid}
-        out_a = base.diffusion_model.ca(x, ctx, transformer_options=to_a)
-        assert hasattr(base.diffusion_model.ca, "_rtx3050_kv_cache") and len(base.diffusion_model.ca._rtx3050_kv_cache) == 1
+        # --- Part A: LoRA A -> B -> A round-trip ---
+        w_orig = base.diffusion_model.ca.to_k.weight.detach().clone()
+        uuid_a = uuid.uuid4()
+        uuid_b = uuid.uuid4()
 
-        # Mutate weight in-place (simulating LoRA B applied in-place) + new patches_uuid
-        base.diffusion_model.ca.to_k.weight.mul_(2.0)
-        patcher.patches_uuid = uuid.uuid4()
+        patcher.patches_uuid = uuid_a
         patcher.patch_model(device_to=torch.device(DEVICE))
-        to_b = {"_rtx3050_patch_uuid": base.diffusion_model._rtx3050_patch_uuid}
-        out_b = base.diffusion_model.ca(x, ctx, transformer_options=to_b)
-        assert not torch.equal(out_a, out_b), "Stale cache hit after LoRA UUID change!"
+        to = lambda: {"_rtx3050_patch_uuid": base.diffusion_model._rtx3050_patch_uuid, "_rtx3050_num_ca": 1}
+        out_a1 = base.diffusion_model.ca(x, ctx, transformer_options=to())
+        assert torch.equal(out_a1, run_uncached(to()))
 
-        # Attach opaque custom weight_function with mutable strength
+        base.diffusion_model.ca.to_k.weight.data.copy_(w_orig * 2.0)
+        patcher.patches_uuid = uuid_b
+        patcher.patch_model(device_to=torch.device(DEVICE))
+        out_b = base.diffusion_model.ca(x, ctx, transformer_options=to())
+        assert torch.equal(out_b, run_uncached(to())) and not torch.equal(out_a1, out_b)
+
+        # Return to LoRA A!
+        base.diffusion_model.ca.to_k.weight.data.copy_(w_orig)
+        patcher.patches_uuid = uuid_a
+        patcher.patch_model(device_to=torch.device(DEVICE))
+        out_a2 = base.diffusion_model.ca(x, ctx, transformer_options=to())
+        assert torch.equal(out_a2, out_a1), "LoRA A -> B -> A round-trip failed!"
+
+        # --- Part B: Same-UUID ComfyUI patch_hooks() / unpatch_hooks() with .data.copy_() ---
+        # Warm cache with base weights
+        _ = base.diffusion_model.ca(x, ctx, transformer_options=to())
+        assert hasattr(base.diffusion_model.ca, "_rtx3050_kv_cache")
+
+        # Register a real ComfyUI weight hook that modifies diffusion_model.ca.to_k.weight under SAME patches_uuid
+        hook = comfy.hooks.WeightHook(strength_model=1.0, strength_clip=0.0)
+        hg = comfy.hooks.HookGroup()
+        hg.add(hook)
+        delta = torch.ones_like(w_orig) * 0.5
+        patcher.add_hook_patches(hook, {"diffusion_model.ca.to_k.weight": ("diff", (delta,))}, strength_patch=1.0)
+        same_uuid_before = patcher.patches_uuid
+
+        patcher.patch_hooks(hg)
+        assert patcher.patches_uuid == same_uuid_before  # proves UUID did NOT change
+        assert not hasattr(base.diffusion_model.ca, "_rtx3050_kv_cache"), "patch_hooks did not clear cache!"
+        out_hooked = base.diffusion_model.ca(x, ctx, transformer_options=to())
+        ref_hooked = run_uncached(to())
+        assert torch.equal(out_hooked, ref_hooked), "Stale cache after same-UUID patch_hooks!"
+        assert not torch.equal(out_hooked, out_a2), "Hook weight change had no effect!"
+
+        # Restore via unpatch_hooks under SAME patches_uuid
+        patcher.unpatch_hooks()
+        assert not hasattr(base.diffusion_model.ca, "_rtx3050_kv_cache"), "unpatch_hooks did not clear cache!"
+        out_restored = base.diffusion_model.ca(x, ctx, transformer_options=to())
+        assert torch.equal(out_restored, out_a2), "Stale cache after same-UUID unpatch_hooks!"
+
+        # --- Part C: Opaque dynamic weight_function bypass ---
         strength = [1.0]
-        def opaque_hook(w, *args, **kwargs):
-            return w * strength[0]
-        base.diffusion_model.ca.to_k.weight_function = [opaque_hook]
-        out_h1 = base.diffusion_model.ca(x, ctx, transformer_options=to_b)
+        base.diffusion_model.ca.to_k.weight_function = [lambda w, *a, **kw: w * strength[0]]
+        o1 = base.diffusion_model.ca(x, ctx, transformer_options=to())
         strength[0] = 3.0
-        out_h2 = base.diffusion_model.ca(x, ctx, transformer_options=to_b)
-        assert not torch.equal(out_h1, out_h2), "Opaque weight_function was erroneously cached!"
+        o2 = base.diffusion_model.ca(x, ctx, transformer_options=to())
+        assert not torch.equal(o1, o2), "Opaque weight_function erroneously cached!"
         base.diffusion_model.ca.to_k.weight_function = []
 
-        # Unload must wipe all _rtx3050_* caches
-        _ = base.diffusion_model.ca(x, ctx, transformer_options=to_b)
+        # --- Part D: partially_unload & unpatch_model cleanup ---
+        _ = base.diffusion_model.ca(x, ctx, transformer_options=to())
         assert hasattr(base.diffusion_model.ca, "_rtx3050_kv_cache")
+        patcher.partially_unload(torch.device("cpu"), memory_to_free=1024)
+        assert not hasattr(base.diffusion_model.ca, "_rtx3050_kv_cache"), "partially_unload leaked cache!"
+
+        _ = base.diffusion_model.ca(x, ctx, transformer_options=to())
         patcher.unpatch_model(device_to=torch.device("cpu"), unpatch_weights=True)
-        assert not hasattr(base.diffusion_model.ca, "_rtx3050_kv_cache"), "Cache leaked after unpatch_model!"
-    print("[PASS] 5. LoRA UUID invalidation, opaque hook bypass, and offload cache cleanup verified")
+        assert not hasattr(base.diffusion_model.ca, "_rtx3050_kv_cache"), "unpatch_model leaked cache!"
+
+        # --- Part E: Byte-budget eviction when n_ca makes budget tight ---
+        # Each ctx + k + v ~ 3 * (1*8*64*2) = 3072 bytes; set _rtx3050_num_ca so budget fits 1 entry, not 2
+        patcher.patch_model(device_to=torch.device(DEVICE))
+        ctx2 = torch.randn(1, 8, 64, device=DEVICE, dtype=torch.float16)
+        tight_to = {"_rtx3050_patch_uuid": base.diffusion_model._rtx3050_patch_uuid, "_rtx3050_num_ca": 40000}
+        _ = base.diffusion_model.ca(x, ctx, transformer_options=tight_to)
+        _ = base.diffusion_model.ca(x, ctx2, transformer_options=tight_to)
+        assert len(base.diffusion_model.ca._rtx3050_kv_cache) == 1, "Byte budget failed to evict older entry!"
+    print("[PASS] 5. LoRA A->B->A, same-UUID patch_hooks/unpatch_hooks, opaque hook, partial unload, and byte budget verified")
 
 
 def test_6_krea2_override_outpatch_and_pe_hit():
-    # Minimal Krea2 SingleStreamDiT (features=128, heads=4, kvheads=2, txtlayers=2, txtdim=64, layers=1)
     model = _init_finite(km.SingleStreamDiT(
         patch=2, channels=4, features=128, heads=4, kvheads=2, layers=1,
         multiplier=2, tdim=64, txtlayers=2, txtdim=64, txtheads=2, txtkvheads=2,
         operations=comfy.ops.disable_weight_init,
     ).to(device=DEVICE, dtype=DTYPE).eval())
 
-    x = torch.randn(1, 4, 8, 8, device=DEVICE, dtype=DTYPE)
+    # Odd spatial size (7x9) + multiple refs of DIFFERENT shapes to stress PE cache keys & padding
+    x_odd = torch.randn(1, 4, 7, 9, device=DEVICE, dtype=DTYPE)
     ts = torch.tensor([0.5], device=DEVICE, dtype=torch.float32)
     ctx = torch.randn(1, 6, 2 * 64, device=DEVICE, dtype=DTYPE)
+    ref_a = [torch.randn(1, 4, 6, 8, device=DEVICE, dtype=DTYPE), torch.randn(1, 4, 4, 4, device=DEVICE, dtype=DTYPE)]
+    ref_b = [torch.randn(1, 4, 8, 6, device=DEVICE, dtype=DTYPE), torch.randn(1, 4, 4, 4, device=DEVICE, dtype=DTYPE)]
 
     with torch.inference_mode():
-        # Warm cache + verify PE cache hit produces identical output to unpatched
-        out1 = model(x, ts, ctx)
-        assert len(model._rtx3050_txt_cache) == 1
-        assert len(model._rtx3050_pe_cache) == 1
-        out2 = model(x, ts, ctx)
-        assert torch.equal(out1, out2), "Krea2 cached second pass drifted!"
+        # Compare PE-cache-ON (miss + hit) directly against PE-cache-OFF baseline!
+        config.KREA2_CACHE_PE = False
+        ref_out_a = model(x_odd, ts, ctx, ref_latents=ref_a, ref_latents_method="index")
+        ref_out_b = model(x_odd, ts, ctx, ref_latents=ref_b, ref_latents_method="index")
+        config.KREA2_CACHE_PE = True
 
-        # Check optimized_attention_override is NOT skipped by text cache and receives full KV heads
+        out_a1 = model(x_odd, ts, ctx, ref_latents=ref_a, ref_latents_method="index")  # PE miss
+        out_a2 = model(x_odd, ts, ctx, ref_latents=ref_a, ref_latents_method="index")  # PE hit (skips img_ids)
+        out_b1 = model(x_odd, ts, ctx, ref_latents=ref_b, ref_latents_method="index")  # different ref shape -> distinct key!
+        assert torch.equal(out_a1, ref_out_a) and torch.equal(out_a2, ref_out_a), "Krea2 PE hit diverged from uncached!"
+        assert torch.equal(out_b1, ref_out_b), "Krea2 PE key collision across ref shapes!"
+        assert len(model._rtx3050_pe_cache) == 2
+
+        # optimized_attention_override bypass + GQA repeat_interleave fallback
         override_calls = []
         def my_override(orig_fn, *args, **kwargs):
-            # args: q, k, v, heads
-            q, k, v = args[0], args[1], args[2]
-            if isinstance(q, attn_mod.AttentionTensorContainer):
-                q, k, v = q.take(), k.take(), v.take()
-            override_calls.append((q.shape, k.shape, kwargs.get("enable_gqa", False)))
+            override_calls.append(kwargs.get("enable_gqa", False))
             return orig_fn(*args, **kwargs)
-        _ = model(x, ts, ctx, transformer_options={"optimized_attention_override": my_override})
-        # 2 layerwise + 2 refiner (in txtfusion) + 1 main block = 5 attention calls
+        _ = model(x_odd, ts, ctx, transformer_options={"optimized_attention_override": my_override})
         assert len(override_calls) == 5, f"Text cache skipped attention override! calls={len(override_calls)}"
-        # Main block call (last) must NOT pass enable_gqa=True when override is active
-        assert override_calls[-1][2] is False, "enable_gqa was True under optimized_attention_override!"
+        assert override_calls[-1] is False, "enable_gqa was True under optimized_attention_override!"
 
-        # Check attn1_output_patch returned tensor is NOT mutated in-place
-        saved_patch_tensor = []
+        # attn1_output_patch non-mutation
+        saved = []
         def my_out_patch(out, extra):
             t = out.clone()
-            saved_patch_tensor.append((t, t.clone()))
+            saved.append((t, t.clone()))
             return t
-        _ = model(x, ts, ctx, transformer_options={"patches": {"attn1_output_patch": [my_out_patch]}})
-        assert len(saved_patch_tensor) == 1
-        assert torch.equal(saved_patch_tensor[0][0], saved_patch_tensor[0][1]), "attn1_output_patch tensor mutated in-place!"
-    print("[PASS] 6. Krea2 override bypass, GQA fallback, attn1_output_patch non-mutation, and PE cache hit verified")
+        _ = model(x_odd, ts, ctx, transformer_options={"patches": {"attn1_output_patch": [my_out_patch]}})
+        assert torch.equal(saved[0][0], saved[0][1]), "attn1_output_patch tensor mutated in-place!"
+    print("[PASS] 6. Krea2 override, GQA fallback, attn1_output_patch, and odd-size/multi-ref PE cache verified")
 
 
 def test_7_moss_override_bypass():
@@ -274,15 +344,12 @@ def test_7_moss_override_bypass():
         _ = te(x, pe, transformer_options={})
         assert len(te._rtx3050_te_cache) == 1
         calls = []
-        def my_override(orig_fn, *args, **kwargs):
-            calls.append(1)
-            return orig_fn(*args, **kwargs)
-        _ = te(x, pe, transformer_options={"optimized_attention_override": my_override})
+        _ = te(x, pe, transformer_options={"optimized_attention_override": lambda fn, *a, **kw: (calls.append(1), fn(*a, **kw))[1]})
         assert len(calls) == 2, f"MOSS TextEmbedder cache skipped override! calls={len(calls)}"
     print("[PASS] 7. MOSS-Image TextEmbedder bypasses cache under optimized_attention_override")
 
 
-def test_8_sdxl_scoped_cudnn_and_fp16acc():
+def test_8_sdxl_scoped_flags_and_exception_recovery():
     unet = _init_finite(oai_mod.UNetModel(
         image_size=16, in_channels=4, model_channels=32, out_channels=4,
         num_res_blocks=1, channel_mult=(1, 2),
@@ -292,16 +359,50 @@ def test_8_sdxl_scoped_cudnn_and_fp16acc():
         operations=comfy.ops.disable_weight_init,
     ).to(device=DEVICE, dtype=torch.float16).eval())
 
-    torch.backends.cudnn.benchmark = False
-    torch.backends.cuda.matmul.allow_fp16_accumulation = False
     x = torch.randn(1, 4, 16, 16, device=DEVICE, dtype=torch.float16)
     t = torch.tensor([10], device=DEVICE)
     ctx = torch.randn(1, 8, 32, device=DEVICE, dtype=torch.float16)
+
+    # Case A: both initially False -> restored to False
+    torch.backends.cudnn.benchmark = False
+    torch.backends.cuda.matmul.allow_fp16_accumulation = False
     with torch.inference_mode():
         _ = unet(x, timesteps=t, context=ctx)
-    assert torch.backends.cudnn.benchmark is False, "cudnn.benchmark leaked globally after SDXL!"
-    assert torch.backends.cuda.matmul.allow_fp16_accumulation is False, "allow_fp16_accumulation leaked!"
-    print("[PASS] 8. SDXL scoped cudnn.benchmark & allow_fp16_accumulation cleanly restored")
+    assert torch.backends.cudnn.benchmark is False
+    assert torch.backends.cuda.matmul.allow_fp16_accumulation is False
+
+    # Case B: both initially True -> stay True
+    torch.backends.cudnn.benchmark = True
+    torch.backends.cuda.matmul.allow_fp16_accumulation = True
+    with torch.inference_mode():
+        _ = unet(x, timesteps=t, context=ctx)
+    assert torch.backends.cudnn.benchmark is True
+    assert torch.backends.cuda.matmul.allow_fp16_accumulation is True
+
+    # Case C: exception inside 2nd setter still restores 1st setter (cudnn.benchmark)
+    torch.backends.cudnn.benchmark = False
+    torch.backends.cuda.matmul.allow_fp16_accumulation = False
+    orig_matmul_cls = type(torch.backends.cuda.matmul)
+    orig_setattr = orig_matmul_cls.__setattr__
+
+    def failing_setattr(self, name, val):
+        if name == "allow_fp16_accumulation" and val:
+            raise RuntimeError("simulated setter failure")
+        return orig_setattr(self, name, val)
+
+    try:
+        orig_matmul_cls.__setattr__ = failing_setattr
+        raised = False
+        try:
+            with torch.inference_mode():
+                _ = unet(x, timesteps=t, context=ctx)
+        except RuntimeError:
+            raised = True
+        assert raised, "Expected simulated setter failure"
+        assert torch.backends.cudnn.benchmark is False, "cudnn.benchmark leaked on 2nd setter exception!"
+    finally:
+        orig_matmul_cls.__setattr__ = orig_setattr
+    print("[PASS] 8. SDXL scoped flags (False, already-True, and setter-exception recovery) verified")
 
 
 def test_9_storage_nested_nfs_mount():
@@ -317,11 +418,18 @@ def test_9_storage_nested_nfs_mount():
     print("[PASS] 9. storage_patch longest-mount-first prevents nested NFS/FUSE false NVMe match")
 
 
-def test_10_regional_compile_branch_isolation():
+def test_10_regional_compile_branch_isolation_and_prior_patch():
+    class TinyBlock(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.scale = 1.0
+        def forward(self, x):
+            return x * self.scale
+
     class TinyDM(nn.Module):
         def __init__(self):
             super().__init__()
-            self.blocks = nn.ModuleList([nn.Linear(16, 16), nn.Linear(16, 16)])
+            self.blocks = nn.ModuleList([TinyBlock()])
 
     class TinyBase(nn.Module):
         def __init__(self):
@@ -330,30 +438,71 @@ def test_10_regional_compile_branch_isolation():
 
     base = TinyBase()
     m_orig = mp.ModelPatcher(base, load_device=torch.device("cpu"), offload_device=torch.device("cpu"))
-    orig_fwd_0 = base.diffusion_model.blocks[0].forward
 
+    # Branch A has a pre-existing object_patch on block 0 forward (adds +10.0)
+    m_branch_a = m_orig.clone()
+    orig_fwd = base.diffusion_model.blocks[0].forward
+    m_branch_a.add_object_patch("diffusion_model.blocks.0.forward", lambda x: orig_fwd(x) + 10.0)
+
+    # Apply RegionalCompile (mocking torch.compile as an identity wrapper so we verify actual dispatch)
     node = nodes.RTX3050RegionalCompile()
-    (m_c1,) = node.apply(m_orig, mode="default", dynamic=True)
-    (m_c2,) = node.apply(m_orig, mode="reduce-overhead", dynamic=False)
+    with patch("torch.compile", side_effect=lambda fn, **kw: (lambda x, _f=fn, _kw=kw: _f(x))):
+        (m_comp_a,) = node.apply(m_branch_a, mode="default", dynamic=True)
+        (m_comp_b,) = node.apply(m_orig, mode="default", dynamic=True)
 
-    # Original model & shared module must NOT be mutated
-    assert base.diffusion_model.blocks[0].forward == orig_fwd_0
-    assert "diffusion_model.blocks.0.forward" not in m_orig.object_patches
-    assert "diffusion_model.blocks.0.forward" in m_c1.object_patches
-    assert "diffusion_model.blocks.0.forward" in m_c2.object_patches
-    assert m_c1.object_patches["diffusion_model.blocks.0.forward"] is not m_c2.object_patches["diffusion_model.blocks.0.forward"]
-    print("[PASS] 10. RTX3050RegionalCompile isolates cloned branches and keys by (mode, dynamic)")
+    x = torch.ones(4)
+    # Apply branch A -> call -> unpatch
+    m_comp_a.patch_model()
+    out_a = base.diffusion_model.blocks[0].forward(x)
+    m_comp_a.unpatch_model()
+
+    # Apply branch B -> call -> unpatch
+    m_comp_b.patch_model()
+    out_b = base.diffusion_model.blocks[0].forward(x)
+    m_comp_b.unpatch_model()
+
+    # Original unpatched call
+    out_orig = base.diffusion_model.blocks[0].forward(x)
+
+    assert torch.allclose(out_a, torch.full((4,), 11.0)), f"Prior object_patch lost in branch A: {out_a}"
+    assert torch.allclose(out_b, torch.ones(4)), f"Branch B polluted by branch A: {out_b}"
+    assert torch.allclose(out_orig, torch.ones(4))
+    print("[PASS] 10. RTX3050RegionalCompile preserves pre-existing object_patches & isolates branches end-to-end")
+
+
+def test_11_triton_jit_failure_fallback():
+    x = torch.randn(4, 64, device=DEVICE, dtype=torch.float16)
+    g = torch.randn(4, 64, device=DEVICE, dtype=torch.float16)
+    ref_silu = torch.nn.functional.silu(x.clone()) * g
+    ref_geglu = x[:, :32] * torch.nn.functional.gelu(x[:, 32:])
+
+    class _FailingKernel:
+        def __getitem__(self, grid):
+            raise RuntimeError("simulated JIT error")
+
+    orig_avail = triton_kernels.TRITON_AVAILABLE
+    try:
+        with patch.object(triton_kernels, "_silu_mul_inplace_kernel", _FailingKernel()):
+            out_silu = triton_kernels.fused_silu_mul_inplace(x.clone(), g, use_triton=True)
+        assert triton_kernels.TRITON_AVAILABLE is False, "Triton should auto-disable after JIT failure"
+        out_geglu = triton_kernels.fused_geglu_packed(x, use_triton=True)
+        assert torch.allclose(out_silu, ref_silu, atol=1e-3)
+        assert torch.allclose(out_geglu, ref_geglu, atol=1e-3)
+    finally:
+        triton_kernels.TRITON_AVAILABLE = orig_avail
+    print("[PASS] 11. Triton runtime JIT failure falls back cleanly to PyTorch with numerical parity")
 
 
 if __name__ == "__main__":
     test_1_anima_nonzero_dropout()
     test_2_anima_multiframe_video()
-    test_3_anima_forward_hooks()
-    test_4_anima_b2_same_and_diff_timesteps()
-    test_5_cache_lora_uuid_opaque_hook_and_unload()
+    test_3_anima_forward_hooks_full()
+    test_4_anima_dit_entry_b2_same_and_diff_timesteps()
+    test_5_lora_aba_hooks_partial_unload_and_budget()
     test_6_krea2_override_outpatch_and_pe_hit()
     test_7_moss_override_bypass()
-    test_8_sdxl_scoped_cudnn_and_fp16acc()
+    test_8_sdxl_scoped_flags_and_exception_recovery()
     test_9_storage_nested_nfs_mount()
-    test_10_regional_compile_branch_isolation()
-    print("\nALL 10 REGRESSION TESTS PASSED!")
+    test_10_regional_compile_branch_isolation_and_prior_patch()
+    test_11_triton_jit_failure_fallback()
+    print("\nALL 11 REGRESSION TESTS PASSED!")

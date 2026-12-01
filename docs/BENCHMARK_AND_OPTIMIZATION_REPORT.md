@@ -158,7 +158,7 @@
 2. **INT8 ConvRot GEMM `K` 차원 에필로그 분기 법칙 적용**:
    - `K <= 4096` (Attention 출력 투영: Anima `2048`, MOSS `3072`, Krea2 `4096`)은 `linear_input_act(..., residual=x, residual_scale=gate)`가 **+7~15% 빠름** → CFG `B=2` (동일 `timestep` 검증)까지 확대 적용.
    - `K >= 8192` (MLP down/layer2: Anima/MOSS `8192`, Krea2 `14336`)은 epilogue residual 사용 시 split-K GEMM 이탈로 **-10~36% 역행** (`Krea2 mlp.down` `-7.05 ms/블록`) → `addcmul_`로 전환하고 Anima MLP는 `linear_input_act(..., "gelu_tanh")` + `addcmul_`로 분리 (`+2.35 ms/블록`).
-3. **Cross-Attention KV 캐시 GPU→CPU 동기화 스톨 제거**: `_forward` 진입 시 `torch.equal`을 **패스당 1회**만 수행(Anima 40→1회, SDXL 70→1회).
+3. **Cross-Attention KV 캐시 GPU→CPU 동기화 스톨 절감**: `_forward` 진입 시 역순 LRU로 `torch.equal`을 **최대 1~2회(최근 항목 적중 시 1회)**만 수행(Anima 40→1~2회, SDXL 70→1~2회).
 4. **Anima Cross-Attention 하이브리드 분기**: `Lk <= 512` Cross-Attention을 FlashAttention-2 SDPA로 라우팅 (`1.08~1.33×` 가속 + BF16/FP16 정밀도 상승).
 
 ### v2 실측 A/B 결과 (`RTX3050_OPT_ENABLE=0` vs `1`, 동일 체크포인트·동일 `--use-ck-attention`)
