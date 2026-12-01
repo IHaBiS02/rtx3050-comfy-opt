@@ -1,0 +1,125 @@
+{
+  "name": "anima_int8_no_fp16acc_compile_inductor",
+  "workflow": "anima",
+  "unet": "anima-aesthetic-v1.1-int8convrot.safetensors",
+  "compile": "inductor",
+  "comfy_args": [
+    "--enable-manager",
+    "--preview-method",
+    "auto",
+    "--use-ck-attention"
+  ],
+  "extra_env": [],
+  "runs": [
+    {
+      "run_name": "run1_cold",
+      "error": {
+        "node_id": "19",
+        "node_type": "KSampler",
+        "exception_type": "torch._dynamo.exc.TorchRuntimeError",
+        "exception_message": "RuntimeError when making fake tensor call\n  Explanation: Dynamo failed to run FX node with fake tensors: call_method __dlpack__(*(FakeTensor(..., device='cuda:0', size=(1, 16, 4941, 128), dtype=torch.bfloat16),), **{'stream': -1}): got RuntimeError(\"Cannot access data pointer of Tensor (e.g. FakeTensor, FunctionalTensor). If you're using torch.compile/export/fx, it is likely that we are erroneously tracing into a custom kernel. To fix this, please wrap the custom kernel into an opaque custom op. Please see the following for details: https://pytorch.org/tutorials/advanced/custom_ops_landing_page.html\")\n  Hint: Your code may result in an error when running in eager. Please double check that your code doesn't contain a similar error when actually running eager/uncompiled. You can do this by removing the `torch.compile` call, or by using `torch.compiler.set_stance(\"force_eager\")`. \n\n  Developer debug context: \n\n For more details about this graph break, please visit: https://meta-pytorch.github.io/compile-graph-break-site/gb/gb4315.html\n\nfrom user code:\n   File \"/run/host/home/justpain02/distrobox/comfyui-home/ComfyUI/comfy/ldm/modules/attention.py\", line 681, in _attention_comfy_kitchen_int8_containers\n    quantized = comfy_kitchen.prequantize_int8_attention(\n    \n  File \"/run/host/home/justpain02/distrobox/comfyui-home/ComfyUI/.venv/lib/python3.13/site-packages/comfy_kitchen/sage_attention.py\", line 429, in prequantize_int8_attention\n    _cuda_backend._wrap_for_dlpack(q),\n    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^^\n  File \"/run/host/home/justpain02/distrobox/comfyui-home/ComfyUI/.venv/lib/python3.13/site-packages/comfy_kitchen/backends/cuda/__init__.py\", line 600, in _wrap_for_dlpack\n    return tensor.__dlpack__(stream=-1)\n           ~~~~~~~~~~~~~~~~~^^^^^^^^^^^\n\nSet TORCHDYNAMO_VERBOSE=1 for the internal stack trace (please do this especially if you're reporting a bug to PyTorch). For even more developer context, set TORCH_LOGS=\"+dynamo\"\n\n"
+      },
+      "exec_wall_s": 55.757,
+      "cached_nodes": [],
+      "node_timings": [
+        {
+          "node_id": "15",
+          "label": "VAELoader",
+          "duration_s": 0.1997
+        },
+        {
+          "node_id": "54",
+          "label": "ResolutionSelector",
+          "duration_s": 0.0069
+        },
+        {
+          "node_id": "28",
+          "label": "EmptyLatentImage",
+          "duration_s": 0.0069
+        },
+        {
+          "node_id": "45",
+          "label": "CLIPLoader",
+          "duration_s": 0.7374
+        },
+        {
+          "node_id": "12",
+          "label": "CLIPTextEncode (Neg)",
+          "duration_s": 3.4359
+        },
+        {
+          "node_id": "11",
+          "label": "CLIPTextEncode (Pos)",
+          "duration_s": 0.1908
+        },
+        {
+          "node_id": "44",
+          "label": "UNETLoader (anima-aesthetic-v1.1-int8convrot.safetensors)",
+          "duration_s": 0.1128
+        },
+        {
+          "node_id": "90",
+          "label": "TorchCompileModel (inductor)",
+          "duration_s": 4.6
+        }
+      ],
+      "sampler_steps": {},
+      "telemetry_all": {
+        "count": 223,
+        "gpu_util_pct": {
+          "avg": 5.18,
+          "median": 0.0,
+          "max": 100.0
+        },
+        "mem_util_pct": {
+          "avg": 3.14,
+          "median": 0.0,
+          "max": 90.0
+        },
+        "vram_used_mib": {
+          "avg": 2290.36,
+          "median": 2607.0,
+          "max": 2735.0
+        },
+        "power_w": {
+          "avg": 6.96,
+          "median": 6.31,
+          "max": 11.56
+        },
+        "temp_c": {
+          "avg": 48.12,
+          "median": 47.69,
+          "max": 51.91
+        },
+        "sm_mhz": {
+          "avg": 405.64,
+          "median": 210.0,
+          "max": 1207.0
+        },
+        "proc_rss_mib": {
+          "avg": 4237.51,
+          "median": 4638.59,
+          "max": 4742.62
+        },
+        "proc_swap_mib": {
+          "avg": 0.0,
+          "median": 0.0,
+          "max": 0.0
+        },
+        "sys_mem_avail_mib": {
+          "avg": 19870.07,
+          "median": 20934.95,
+          "max": 22779.99
+        },
+        "sys_swap_used_mib": {
+          "avg": 13536.25,
+          "median": 13535.05,
+          "max": 13543.33
+        },
+        "proc_majflt_delta": 310
+      },
+      "telemetry_samplers": null
+    }
+  ],
+  "server_startup_s": 14.545
+}

@@ -1,0 +1,125 @@
+{
+  "name": "anima_int8_no_fp16acc_compile_cudagraphs",
+  "workflow": "anima",
+  "unet": "anima-aesthetic-v1.1-int8convrot.safetensors",
+  "compile": "cudagraphs",
+  "comfy_args": [
+    "--enable-manager",
+    "--preview-method",
+    "auto",
+    "--use-ck-attention"
+  ],
+  "extra_env": [],
+  "runs": [
+    {
+      "run_name": "run1_cold",
+      "error": {
+        "node_id": "19",
+        "node_type": "KSampler",
+        "exception_type": "RuntimeError",
+        "exception_message": "cudaMallocAsync does not yet support checkPoolLiveAllocations. If you need it, please file an issue describing your use case.\n"
+      },
+      "exec_wall_s": 22.628,
+      "cached_nodes": [],
+      "node_timings": [
+        {
+          "node_id": "15",
+          "label": "VAELoader",
+          "duration_s": 0.5343
+        },
+        {
+          "node_id": "54",
+          "label": "ResolutionSelector",
+          "duration_s": 0.0094
+        },
+        {
+          "node_id": "28",
+          "label": "EmptyLatentImage",
+          "duration_s": 0.0268
+        },
+        {
+          "node_id": "45",
+          "label": "CLIPLoader",
+          "duration_s": 1.1513
+        },
+        {
+          "node_id": "12",
+          "label": "CLIPTextEncode (Neg)",
+          "duration_s": 4.6838
+        },
+        {
+          "node_id": "11",
+          "label": "CLIPTextEncode (Pos)",
+          "duration_s": 0.1833
+        },
+        {
+          "node_id": "44",
+          "label": "UNETLoader (anima-aesthetic-v1.1-int8convrot.safetensors)",
+          "duration_s": 0.1182
+        },
+        {
+          "node_id": "90",
+          "label": "TorchCompileModel (cudagraphs)",
+          "duration_s": 0.6495
+        }
+      ],
+      "sampler_steps": {},
+      "telemetry_all": {
+        "count": 91,
+        "gpu_util_pct": {
+          "avg": 5.52,
+          "median": 0.0,
+          "max": 100.0
+        },
+        "mem_util_pct": {
+          "avg": 1.04,
+          "median": 0.0,
+          "max": 16.0
+        },
+        "vram_used_mib": {
+          "avg": 1886.52,
+          "median": 2607.0,
+          "max": 2607.0
+        },
+        "power_w": {
+          "avg": 7.26,
+          "median": 6.19,
+          "max": 10.63
+        },
+        "temp_c": {
+          "avg": 50.25,
+          "median": 50.06,
+          "max": 51.97
+        },
+        "sm_mhz": {
+          "avg": 491.27,
+          "median": 210.0,
+          "max": 1500.0
+        },
+        "proc_rss_mib": {
+          "avg": 3640.24,
+          "median": 4540.92,
+          "max": 4583.26
+        },
+        "proc_swap_mib": {
+          "avg": 0.0,
+          "median": 0.0,
+          "max": 0.0
+        },
+        "sys_mem_avail_mib": {
+          "avg": 18892.72,
+          "median": 19405.91,
+          "max": 19483.27
+        },
+        "sys_swap_used_mib": {
+          "avg": 13524.31,
+          "median": 13524.12,
+          "max": 13524.91
+        },
+        "proc_majflt_delta": 0
+      },
+      "telemetry_samplers": null
+    }
+  ],
+  "server_startup_s": 22.118
+}
