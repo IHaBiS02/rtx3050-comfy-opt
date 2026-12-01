@@ -8,10 +8,10 @@ dependencies = []
 classifiers = ["Operating System :: OS Independent"]
 
 [project.urls]
-Repository = "https://github.com/local/rtx3050-comfy-opt"
+Repository = "https://github.com/IHaBiS02/rtx3050-comfy-opt"
 
 [tool.comfy]
-PublisherId = "local"
+PublisherId = "IHaBiS02"
 DisplayName = "RTX 3050 ComfyUI Runtime Optimizer (Anima & Krea2)"
 Icon = ""
 includes = []
