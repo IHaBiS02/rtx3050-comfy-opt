@@ -65,7 +65,7 @@ rtx3050-comfy-opt/
 │   ├── moss_patch.py
 │   ├── sdxl_patch.py
 │   └── nodes.py
-├── scripts/                    # 벤치마크, 품질 비교, 11종 회귀 테스트(test_regressions.py)
+├── scripts/                    # 벤치마크, 품질 비교, 16종 회귀 테스트(test_regressions.py)
 ├── benchmarks/                 # Baseline 및 전체 A/B 실측 JSON
 └── docs/
     ├── BENCHMARK_AND_OPTIMIZATION_REPORT.md

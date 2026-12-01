@@ -202,14 +202,14 @@
 
 ## 9. `rtx3050_opt/cache_utils.py` 및 제3자 코드 리뷰 반영 안전성 보강
 
-`scripts/test_regressions.py`의 11종 GPU 회귀 테스트로 검증된 안정성·호환성 보강 사항입니다.
+`scripts/test_regressions.py`의 16종 GPU 회귀 테스트(독립 서브프로세스 미적용 vs 적용 패리티 검증 포함)로 검증된 안정성·호환성 보강 사항입니다.
 
 1. **캐시 수명주기 & LoRA/훅 무효화 (`cache_utils.py`)**:
-   - `ModelPatcher` / `ModelPatcherDynamic`의 `patch_model`, `partially_load`, `unpatch_model`, `partially_unload`, `patch_hooks`, `unpatch_hooks`, `restore_hook_patches`에 훅을 걸어 `patches_uuid` 변경(`LoRA A → B → A`) 및 동일 UUID 내 가중치 훅 전환(`.data.copy_`) 시 단조 증가하는 `_rtx3050_hook_gen` 갱신과 함께 캐시를 즉시 무효화하고, 전체·부분 오프로딩 시 모든 `_rtx3050_*` GPU 텐서를 해제합니다.
-   - `weight_function` / `bias_function`에 ComfyUI `LowVramPatch`가 아닌 불투명한 제3자 동적 callable이 붙어 있으면 캐시를 자동 우회합니다.
-   - 2-entry LRU를 **역순(`reversed`)**으로 탐색해 최근 사용 항목은 1회(2번째 항목은 최대 2회) `torch.equal`로 적중시키며, 모델별 VRAM 바이트 예산(Anima KV 384 MiB, SDXL KV 128 MiB [실제 `CrossAttention` 개수 기준 분할], Krea2 Text 48 MiB, MOSS TE 16 MiB, PE/RoPE 16 MiB)을 적용합니다.
+   - `ModelPatcher` / `ModelPatcherDynamic`의 `patch_model`, `partially_load`, `unpatch_model`, `partially_unload`, `patch_hooks`, `unpatch_hooks`, `restore_hook_patches`에 훅을 걸어 `patches_uuid` 변경(`LoRA A → B → A`) 및 동일 UUID 내 가중치 훅 전환(`.data.copy_`) 시 단조 증가하는 `_rtx3050_hook_gen` 갱신과 함께 캐시를 즉시 무효화하고, 전체·부분 오프로딩 시 모든 `_rtx3050_*` GPU 텐서를 해제합니다. 패처 훅 설치 실패 시에는 `build_weight_signature()`가 `None`을 반환해 모든 캐시가 안전하게 비활성화됩니다.
+   - `weight_function` / `bias_function`에 ComfyUI `LowVramPatch`가 아닌 불투명한 제3자 동적 callable이 있거나, `torch.is_grad_enabled()`가 켜져 있거나, 캐시 대상 서브트리 내 어느 모듈에든 `_forward_hooks` / `_forward_pre_hooks`가 등록되어 있으면(`has_forward_hooks`) 캐시를 자동 우회합니다.
+   - 2-entry LRU를 **역순(`reversed`)**으로 탐색해 최근 사용 항목은 1회(2번째 항목은 최대 2회) `torch.equal`로 적중시키며, 모델별 VRAM 바이트 예산(Anima KV 384 MiB, SDXL KV 128 MiB [`BasicTransformerBlock.attn2` 개수만 집계해 70블록 기준 분할], Krea2 Text 48 MiB, MOSS TE 16 MiB, PE/RoPE 16 MiB)을 적용합니다.
 2. **모델별 엣지 케이스 가드**:
-   - **Anima**: `output_dropout`이 `nn.Identity`가 아닌 경우(`dropout > 1e-4`)에도 `residual.addcmul_()`로 잔차를 보존하며, `emb_B_T_D.shape[1] != T`인 다중 프레임 비디오(`T > 1`) 입력은 원본으로 위임하고, `self_attn`/`cross_attn`/`output_proj`/`mlp`/`layer1`/`layer2`에 forward 훅이 등록된 경우 원본 5D `[B, T, H, W, D]` 호출 규약을 유지합니다.
-   - **Krea 2 / MOSS**: `optimized_attention_override` 존재 시 텍스트 캐시를 우회하고(Krea 2는 네이티브 GQA도 `repeat_interleave`로 폴백), Krea 2 `attn1_output_patch` 반환 텐서는 in-place 변조 대신 out-of-place 곱셈을 사용합니다. 또한 Krea 2 PE 캐시 적중 시 `img_ids` / `txtpos` 생성을 생략합니다.
-   - **SDXL**: `cudnn.benchmark`와 `allow_fp16_accumulation` setter를 모두 `try:` 블록 안에 넣어 예외 발생 시에도 복원되도록 보장하며(단일 순차 실행 기준 다른 모델/VAE 누수 방지), 비-SDPA 경로에서 `AttentionTensorContainer` 생성 직후 지역 `q, k, v` 참조를 즉시 해제합니다.
+   - **Anima**: `output_dropout`이 `nn.Identity`가 아닌 경우(`dropout > 1e-4`)에도 out-of-place `torch.addcmul()`로 호출자 입력을 변조하지 않고 잔차를 보존하며, `emb_B_T_D.shape[1] != T`인 다중 프레임 비디오(`T > 1`)·`torch.is_grad_enabled()`·`LayerNorm` 훅·서브모듈 forward 훅/인스턴스 패치 시 원본 경로로 안전하게 위임하고, 체크포인트 지정 `preferred_attention.function`이 설정된 경우 하이브리드 SDPA로 우회하지 않고 그대로 존중합니다.
+   - **Krea 2 / MOSS**: `optimized_attention_override` 존재 시 텍스트 캐시를 우회하고(Krea 2는 네이티브 GQA도 `repeat_interleave`로 폴백), Krea 2 `attn1_output_patch` 반환 텐서 및 첫 번째 블록 잔차는 out-of-place로 처리해 호출자 입력을 변조하지 않으며, `attn`/`qknorm`/`mlp`/`proj["o"]`/정규화 계층의 forward 훅·인스턴스 패치 및 `torch.is_grad_enabled()` autograd를 모두 보존합니다.
+   - **SDXL**: `UNetModel.forward` / `CrossAttention.forward`에서 ComfyUI `SpatialTransformer`의 `list[Tensor]` per-depth `context` 입력과 `torch.is_grad_enabled()`(GEGLU·CrossAttention autograd)를 안전하게 처리하고, 체크포인트 지정 `preferred_attention.function`을 존중하며, `cudnn.benchmark`와 `allow_fp16_accumulation` setter를 중첩 `try/finally`로 복원합니다.
    - **`storage_patch` / `nodes` / `triton_kernels`**: 마운트 최장 prefix 매칭을 `/dev/` 필터링보다 먼저 수행해 NVMe 하위 NFS/FUSE 오판을 차단했고, `RTX3050RegionalCompile`은 `m.get_model_object()`로 분기별 기존 `object_patch`를 보존해 `(target_identity, mode, dynamic)` 단위로 캐시·적용하며, Triton 커널은 ROCm 비활성 및 런타임 JIT 실패 시 PyTorch 폴백을 제공합니다.

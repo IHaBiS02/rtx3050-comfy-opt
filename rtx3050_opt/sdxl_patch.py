@@ -27,7 +27,7 @@ import logging
 import torch
 
 from . import config
-from .cache_utils import build_weight_signature, resolve_pass_ctx_id
+from .cache_utils import build_weight_signature, has_forward_hooks, resolve_pass_ctx_id
 from .triton_kernels import fused_geglu_packed
 
 logger = logging.getLogger("rtx3050_comfy_opt")
@@ -53,22 +53,30 @@ def install() -> bool:
     orig_ca_forward = attn_mod.CrossAttention.forward
 
     def fast_unet_forward(self, x, timesteps=None, context=None, y=None, control=None, transformer_options={}, **kwargs):
-        if comfy.model_management.in_training or not x.is_cuda:
+        if comfy.model_management.in_training or torch.is_grad_enabled() or not x.is_cuda:
             return orig_unet_forward(self, x, timesteps=timesteps, context=context, y=y, control=control, transformer_options=transformer_options, **kwargs)
 
-        # Count actual CrossAttention modules once per UNet instance for accurate budget split
+        # Count actual Cross-Attention (attn2) modules once per UNet instance for accurate budget split
+        # (counting all CrossAttention modules would double-count attn1 self-attention: 140 instead of 70)
         n_ca = getattr(self, "_rtx3050_num_ca", None)
         if n_ca is None:
-            n_ca = max(1, sum(1 for m in self.modules() if isinstance(m, attn_mod.CrossAttention)))
+            n_ca = sum(
+                1 for m in self.modules()
+                if isinstance(m, attn_mod.BasicTransformerBlock)
+                and isinstance(getattr(m, "attn2", None), attn_mod.CrossAttention)
+            )
+            if n_ca == 0:
+                n_ca = max(1, sum(1 for m in self.modules() if isinstance(m, attn_mod.CrossAttention)))
             self._rtx3050_num_ca = n_ca
 
         # Reverse-LRU context verification at UNetModel.forward entry
+        # Note: ComfyUI SpatialTransformer supports list[Tensor] contexts; guard isinstance(Tensor) first.
         to = transformer_options.copy()
         to["_rtx3050_patch_uuid"] = getattr(self, "_rtx3050_patch_uuid", None)
         to["_rtx3050_num_ca"] = n_ca
         if (
             config.SDXL_CACHE_CROSS_KV
-            and context is not None
+            and isinstance(context, torch.Tensor)
             and context.is_cuda
             and (context.numel() * context.element_size() <= _MAX_CTX_BYTES)
             and not to.get("patches")
@@ -102,7 +110,7 @@ def install() -> bool:
                     torch.backends.cudnn.benchmark = prev_cudnn
 
     def fast_geglu_forward(self, x):
-        if comfy.model_management.in_training or not config.SDXL_USE_TRITON or not x.is_cuda:
+        if comfy.model_management.in_training or torch.is_grad_enabled() or not config.SDXL_USE_TRITON or not x.is_cuda:
             return orig_geglu_forward(self, x)
         p = self.proj(x)
         if p.is_cuda and p.is_contiguous():
@@ -114,20 +122,19 @@ def install() -> bool:
         if comfy.model_management.in_training or not x.is_cuda:
             return orig_ca_forward(self, x, context=context, value=value, mask=mask, transformer_options=transformer_options)
 
-        is_cross = (context is not None) and (value is None)
+        is_cross = isinstance(context, torch.Tensor) and (value is None)
         q = self.to_q(x)
 
         k = v = None
         if (
             config.SDXL_CACHE_CROSS_KV
+            and not torch.is_grad_enabled()
             and is_cross
             and context.is_cuda
             and (context.numel() * context.element_size() <= _MAX_CTX_BYTES)
             and not transformer_options.get("patches")
-            and not getattr(self.to_k, "_forward_hooks", None)
-            and not getattr(self.to_k, "_forward_pre_hooks", None)
-            and not getattr(self.to_v, "_forward_hooks", None)
-            and not getattr(self.to_v, "_forward_pre_hooks", None)
+            and not has_forward_hooks(self.to_k)
+            and not has_forward_hooks(self.to_v)
         ):
             patch_uuid = transformer_options.get("_rtx3050_patch_uuid")
             wsig = build_weight_signature((self.to_k, self.to_v), patch_uuid)
@@ -208,6 +215,7 @@ def install() -> bool:
             and mask is None
             and q.dtype in (torch.float16, torch.bfloat16)
             and "optimized_attention_override" not in transformer_options
+            and getattr(self.comfy_attention, "function", None) is None
             and (k.shape[1] <= 256 or q.shape[1] <= 1024)
         )
         if use_sdpa:

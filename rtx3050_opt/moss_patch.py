@@ -19,7 +19,7 @@ import logging
 import torch
 
 from . import config
-from .cache_utils import build_weight_signature
+from .cache_utils import build_weight_signature, has_forward_hooks
 from .triton_kernels import fused_situ, fused_situ_packed
 
 logger = logging.getLogger("rtx3050_comfy_opt")
@@ -53,12 +53,12 @@ def install() -> bool:
     orig_moss_forward = mm_moss.MOSSImage._forward
 
     def fast_situ(hidden, gate):
-        if comfy.model_management.in_training or not config.MOSS_USE_TRITON:
+        if comfy.model_management.in_training or torch.is_grad_enabled() or not config.MOSS_USE_TRITON:
             return orig_situ(hidden, gate)
         return fused_situ(hidden, gate, use_triton=True)
 
     def fast_situ_eager(x):
-        if comfy.model_management.in_training or not config.MOSS_USE_TRITON:
+        if comfy.model_management.in_training or torch.is_grad_enabled() or not config.MOSS_USE_TRITON:
             return orig_situ_eager(x) if orig_situ_eager is not None else orig_situ(*x.chunk(2, dim=-1))
         return fused_situ_packed(x, use_triton=True)
 
@@ -67,9 +67,14 @@ def install() -> bool:
             not config.MOSS_FUSE_ATTN_RESIDUAL
             or ref is not None
             or comfy.model_management.in_training
+            or torch.is_grad_enabled()
             or not x.is_cuda
             or x.shape[0] != 1
             or x.dtype not in (torch.float16, torch.bfloat16)
+            or has_forward_hooks(self.proj["o"])
+            or "forward" in self.proj["o"].__dict__
+            or has_forward_hooks(self.norm1)
+            or has_forward_hooks(self.norm2)
         ):
             return orig_block_forward(self, x, mod, pe, transformer_options, ref, ref_kv, kv_out, mask)
 
@@ -94,7 +99,7 @@ def install() -> bool:
         return mm_moss.residual(x, comfy.ops.linear_input_act(self.proj["ffn_down"], y, "situ"), mod, 5, None)
 
     def fast_rope(self, h, w, text_len, device, transformer_options={}, ref_shapes=(), f_offset=0):
-        if not config.MOSS_CACHE_ROPE or comfy.model_management.in_training:
+        if not config.MOSS_CACHE_ROPE or comfy.model_management.in_training or torch.is_grad_enabled():
             return orig_rope(self, h, w, text_len, device, transformer_options, ref_shapes, f_offset)
 
         ro = transformer_options.get("rope_options", {})
@@ -132,6 +137,7 @@ def install() -> bool:
         if (
             not config.MOSS_CACHE_TEXT_EMBEDDER
             or comfy.model_management.in_training
+            or torch.is_grad_enabled()
             or not x.is_cuda
             or transformer_options.get("patches")
             or transformer_options.get("patches_replace")

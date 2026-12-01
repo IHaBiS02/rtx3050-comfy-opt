@@ -28,7 +28,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from . import config
-from .cache_utils import build_weight_signature, resolve_pass_ctx_id
+from .cache_utils import build_weight_signature, has_forward_hooks as _has_forward_hooks, resolve_pass_ctx_id
 
 logger = logging.getLogger("rtx3050_comfy_opt")
 _INSTALLED = False
@@ -37,14 +37,6 @@ _MAX_CROSS_KV_ENTRIES = 2
 _MAX_CROSS_CTX_BYTES = 4 * 1024 * 1024
 # 40 blocks x (B=2, Lk=512, D=2048, BF16) K+V = 320 MiB; cap at 384 MiB and clear on offload.
 _MAX_KV_VRAM_BYTES = 384 * 1024 * 1024
-
-
-def _has_forward_hooks(mod: nn.Module) -> bool:
-    """Return True if `mod` or any child submodule has forward or pre-forward hooks."""
-    for sub in mod.modules():
-        if getattr(sub, "_forward_hooks", None) or getattr(sub, "_forward_pre_hooks", None):
-            return True
-    return False
 
 
 def install() -> bool:
@@ -67,6 +59,7 @@ def install() -> bool:
 
     ck = comfy.quant_ops.ck
     orig_attn_init = p2.Attention.__init__
+    orig_compute_qkv = p2.Attention.compute_qkv
     orig_block_forward = p2.Block.forward
     orig_final_forward = p2.FinalLayer.forward
     orig_torch_attn_op = p2.torch_attention_op
@@ -87,6 +80,7 @@ def install() -> bool:
                 and lk != q_B_S_H_D.shape[1]
                 and q_B_S_H_D.dtype in (torch.float16, torch.bfloat16)
                 and "optimized_attention_override" not in transformer_options
+                and getattr(preferred_attention, "function", None) is None
             )
             if use_sdpa:
                 q_t = q_B_S_H_D.transpose(1, 2)
@@ -110,6 +104,8 @@ def install() -> bool:
         return orig_torch_attn_op(q_B_S_H_D, k_B_S_H_D, v_B_S_H_D, transformer_options=transformer_options, preferred_attention=preferred_attention)
 
     def fast_compute_qkv(self, x, context=None, rope_emb=None, transformer_options={}):
+        if comfy.model_management.in_training or torch.is_grad_enabled():
+            return orig_compute_qkv(self, x, context=context, rope_emb=rope_emb, transformer_options=transformer_options)
         context = x if context is None else context
         q_input, k_input, v_input = x, context, context
 
@@ -278,8 +274,9 @@ def install() -> bool:
                 residual_scale=gate_1d,
             )
         # Preserve exact residual addition when output_dropout is non-Identity (e.g., dropout > 1e-4)
+        # Out-of-place so caller's input tensor is never mutated when called on the first residual
         out = attn_mod.output_dropout(attn_mod.output_proj(attn_out))
-        return residual.addcmul_(out.to(residual.dtype), gate_1d)
+        return torch.addcmul(residual, gate_1d, out.to(residual.dtype))
 
     def fast_block_forward(
         self,
@@ -294,10 +291,15 @@ def install() -> bool:
         B, T, H, W, D = x_B_T_H_W_D.shape
         if (
             comfy.model_management.in_training
+            or torch.is_grad_enabled()
             or not x_B_T_H_W_D.is_cuda
             or x_B_T_H_W_D.dtype not in (torch.float16, torch.bfloat16)
             # Delegate multi-frame video with single per-batch timestep to upstream broadcast path
             or (emb_B_T_D.shape[1] != T)
+            # Preserve hooks attached to any of the block's LayerNorm modules
+            or _has_forward_hooks(self.layer_norm_self_attn)
+            or _has_forward_hooks(self.layer_norm_cross_attn)
+            or _has_forward_hooks(self.layer_norm_mlp)
         ):
             return orig_block_forward(
                 self, x_B_T_H_W_D, emb_B_T_D, crossattn_emb,
@@ -342,7 +344,7 @@ def install() -> bool:
         if residual_dtype != compute_dtype:
             norm_x = norm_x.to(compute_dtype)
 
-        if base_fuse_attn and not _has_forward_hooks(self.self_attn):
+        if base_fuse_attn and not _has_forward_hooks(self.self_attn) and "forward" not in self.self_attn.__dict__:
             x_flat = _run_attn_with_residual(
                 self.self_attn, norm_x, None, rope_emb_L_1_1_D, transformer_options,
                 x_flat, gate_sa[0].reshape(-1).to(residual_dtype),
@@ -354,7 +356,8 @@ def install() -> bool:
                 rope_emb=rope_emb_L_1_1_D, transformer_options=transformer_options,
             ).reshape(B * T, N, D)
             del norm_x
-            x_flat = x_flat.addcmul_(res_sa.to(residual_dtype), gate_sa.reshape(B * T, 1, D).to(residual_dtype))
+            # Use out-of-place addcmul on the first residual so caller's input tensor is never mutated
+            x_flat = torch.addcmul(x_flat, gate_sa.reshape(B * T, 1, D).to(residual_dtype), res_sa.to(residual_dtype))
             del res_sa
 
         # 2. Cross-Attention (output_proj K=2048 benefits from fused epilogue residual)
@@ -367,7 +370,7 @@ def install() -> bool:
         if residual_dtype != compute_dtype:
             norm_x = norm_x.to(compute_dtype)
 
-        if base_fuse_attn and not _has_forward_hooks(self.cross_attn):
+        if base_fuse_attn and not _has_forward_hooks(self.cross_attn) and "forward" not in self.cross_attn.__dict__:
             x_flat = _run_attn_with_residual(
                 self.cross_attn, norm_x, crossattn_emb, rope_emb_L_1_1_D, transformer_options,
                 x_flat, gate_ca[0].reshape(-1).to(residual_dtype),
@@ -400,7 +403,7 @@ def install() -> bool:
                 args = patch(args)
             norm_x = args["x"].reshape(B * T, N, D)
 
-        if isinstance(self.mlp, p2.GPT2FeedForward) and not _has_forward_hooks(self.mlp):
+        if isinstance(self.mlp, p2.GPT2FeedForward) and not _has_forward_hooks(self.mlp) and "forward" not in self.mlp.__dict__:
             h = self.mlp.layer1(norm_x)
             del norm_x
             if config.ANIMA_GELU_TANH_FUSE:
@@ -423,9 +426,11 @@ def install() -> bool:
         B, T, H, W, D = x_B_T_H_W_D.shape
         if (
             comfy.model_management.in_training
+            or torch.is_grad_enabled()
             or not x_B_T_H_W_D.is_cuda
             or x_B_T_H_W_D.dtype not in (torch.float16, torch.bfloat16)
             or (emb_B_T_D.shape[1] != T)
+            or _has_forward_hooks(self.layer_norm)
         ):
             return orig_final_forward(self, x_B_T_H_W_D, emb_B_T_D, adaln_lora_B_T_3D=adaln_lora_B_T_3D)
 
@@ -443,7 +448,7 @@ def install() -> bool:
         return self.linear(x_norm.to(emb_B_T_D.dtype))
 
     def fast_dit_forward(self, x, timesteps, context, fps=None, padding_mask=None, **kwargs):
-        if comfy.model_management.in_training or not x.is_cuda:
+        if comfy.model_management.in_training or torch.is_grad_enabled() or not x.is_cuda:
             return orig_dit_forward(self, x, timesteps, context, fps=fps, padding_mask=padding_mask, **kwargs)
 
         orig_shape = list(x.shape)

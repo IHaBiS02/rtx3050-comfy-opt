@@ -22,7 +22,10 @@ def _install_all():
         from .rtx3050_opt import cache_utils
         cache_utils.install_patcher_hooks()
     except Exception as e:
-        logger.warning("[rtx3050_comfy_opt] cache_utils hooks failed: %s", e)
+        logger.warning(
+            "[rtx3050_comfy_opt] cache_utils hooks failed (%s); KV/text caches will remain bypassed for safety.",
+            e,
+        )
 
     if config.PATCH_STORAGE:
         try:

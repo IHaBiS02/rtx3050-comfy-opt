@@ -5,8 +5,11 @@ TextEmbedder/txtfusion caches, RoPE/PE caches):
   1. Track ComfyUI's `ModelPatcher.patches_uuid` AND a monotonic hook generation
      counter bumped on `patch_hooks` / `unpatch_hooks` / `restore_hook_patches`
      (catching in-place `prev.data.copy_(value)` weight hook swaps under the same UUID!).
-  2. Automatically bypass caching whenever an opaque non-LowVramPatch dynamic hook
-     is attached to `weight_function` / `bias_function`.
+  2. Automatically bypass caching whenever:
+     - patcher lifecycle hooks failed to install (`not is_patcher_hooks_installed()`),
+     - autograd is enabled (`torch.is_grad_enabled()`),
+     - any target or child module has PyTorch forward/pre-forward hooks, or
+     - an opaque non-LowVramPatch dynamic hook is attached to `weight_function` / `bias_function`.
   3. Clear all GPU cache tensors on BOTH full unload (`unpatch_model(..., unpatch_weights=True)`)
      AND partial VRAM offload (`partially_unload(...)`) so 4GB GPUs never leak cached VRAM.
   4. Provide reverse-LRU lookup (checking the most-recently-used entry first).
@@ -15,6 +18,7 @@ TextEmbedder/txtfusion caches, RoPE/PE caches):
 from collections import OrderedDict
 import logging
 import torch
+import torch.nn as nn
 
 logger = logging.getLogger("rtx3050_comfy_opt")
 _HOOKS_INSTALLED = False
@@ -35,6 +39,18 @@ _CACHE_ATTRS = (
     "_rtx3050_rope_cache",
     "_rtx3050_rope_bytes",
 )
+
+
+def is_patcher_hooks_installed() -> bool:
+    return _HOOKS_INSTALLED
+
+
+def has_forward_hooks(mod: nn.Module) -> bool:
+    """Return True if `mod` or any child submodule has forward or pre-forward hooks."""
+    for sub in mod.modules():
+        if getattr(sub, "_forward_hooks", None) or getattr(sub, "_forward_pre_hooks", None):
+            return True
+    return False
 
 
 def clear_model_caches(root_module) -> int:
@@ -64,12 +80,18 @@ def _is_known_lowvram_patch(fn) -> bool:
 def build_weight_signature(modules, patch_uuid=None) -> tuple | None:
     """Return a hashable signature for `modules`, or `None` if caching must be bypassed.
 
-    Returns `None` when an opaque third-party callable (not ComfyUI's `LowVramPatch`)
-    is present in `weight_function` / `bias_function`, since its internal mutable state
-    cannot be safely tracked by object identity alone.
+    Bypasses caching when:
+      - ModelPatcher lifecycle hooks are not installed (would lack unload/LoRA invalidation),
+      - autograd is enabled (`torch.is_grad_enabled()`),
+      - any module has PyTorch forward / pre-forward hooks, or
+      - an opaque third-party callable (not `LowVramPatch`) is in `weight_function`/`bias_function`.
     """
+    if not _HOOKS_INSTALLED or torch.is_grad_enabled():
+        return None
     sig = [patch_uuid]
     for mod in modules:
+        if getattr(mod, "_forward_hooks", None) or getattr(mod, "_forward_pre_hooks", None):
+            return None
         for p in mod.parameters(recurse=False):
             ver = 0 if p.is_inference() else p._version
             sig.append((id(p), p.data_ptr(), ver))

@@ -23,7 +23,7 @@ import torch
 from einops import rearrange
 
 from . import config
-from .cache_utils import build_weight_signature
+from .cache_utils import build_weight_signature, has_forward_hooks
 from .triton_kernels import fused_sigmoid_mul_inplace, fused_silu_mul_inplace
 
 logger = logging.getLogger("rtx3050_comfy_opt")
@@ -93,6 +93,7 @@ def install() -> bool:
         if (
             not config.KREA2_CACHE_TEXT
             or comfy.model_management.in_training
+            or torch.is_grad_enabled()
             or not context.is_cuda
             or transformer_options.get("patches")
             or transformer_options.get("patches_replace")
@@ -151,7 +152,7 @@ def install() -> bool:
         has_out_patch = "block_index" in transformer_options and "attn1_output_patch" in transformer_patches
 
         qkvg = None
-        if config.USE_COMBINED_LINEAR and hasattr(self, "combined_qkvg"):
+        if config.USE_COMBINED_LINEAR and hasattr(self, "combined_qkvg") and not has_forward_hooks(self):
             qkvg = self.combined_qkvg.forward(x)
 
         if qkvg is not None and qkvg is not NotImplemented:
@@ -171,6 +172,7 @@ def install() -> bool:
         if (
             not has_attn1_patch
             and not torch.is_grad_enabled()
+            and not has_forward_hooks(self.qknorm)
             and freqs is not None
             and q.is_cuda
             and q.dtype in (torch.float16, torch.bfloat16)
@@ -263,9 +265,12 @@ def install() -> bool:
     def fast_block_forward(self, x, vec, freqs, mask=None, timestep_zero_index=None, transformer_options={}):
         if (
             comfy.model_management.in_training
+            or torch.is_grad_enabled()
             or timestep_zero_index is not None
             or not x.is_cuda
             or x.dtype not in (torch.float16, torch.bfloat16)
+            or has_forward_hooks(self.prenorm)
+            or has_forward_hooks(self.postnorm)
         ):
             return orig_block_forward(
                 self, x, vec, freqs, mask=mask,
@@ -276,7 +281,12 @@ def install() -> bool:
         dtype = x.dtype
         prescale, preshift, pregate, postscale, postshift, postgate = self.mod(vec)
         uniform_t = (x.shape[0] == 1) or bool(transformer_options.get("_rtx3050_uniform_t", False))
-        fuse_attn_res = config.KREA2_FUSE_RESIDUAL and uniform_t
+        attn_unwrapped = (
+            not has_forward_hooks(self.attn)
+            and "forward" not in self.attn.__dict__
+            and "forward" not in self.attn.wo.__dict__
+        )
+        fuse_attn_res = config.KREA2_FUSE_RESIDUAL and uniform_t and attn_unwrapped
 
         # 1. Fused Pre-RMSNorm + AdaLN + Attention (wo K=4096 benefits from fused residual)
         ps = prescale.to(dtype)
@@ -293,12 +303,13 @@ def install() -> bool:
             )
             del pre
         else:
-            attn_out = _fast_attn_core(
-                self.attn, pre, freqs=freqs, mask=mask,
+            attn_out = self.attn(
+                pre, freqs=freqs, mask=mask,
                 transformer_options=transformer_options,
             )
             del pre
-            x = x.addcmul_(attn_out, pregate.to(dtype))
+            # Out-of-place on first residual so caller's input tensor is never mutated in-place
+            x = torch.addcmul(x, pregate.to(dtype), attn_out)
             del attn_out
 
         # 2. Fused Post-RMSNorm + AdaLN + SwiGLU MLP
@@ -309,31 +320,44 @@ def install() -> bool:
         eff_postscale = pos_s + post_ns + pos_s * post_ns
         post = ck.rms_adaln(x, eff_postscale, postshift.to(dtype), eps=self.postnorm.eps)
 
-        gu = None
-        if config.USE_COMBINED_LINEAR and hasattr(self.mlp, "combined_gate_up"):
-            gu = self.mlp.combined_gate_up.forward(post)
-
-        if gu is not None and gu is not NotImplemented:
+        mlp_unwrapped = (not has_forward_hooks(self.mlp)) and ("forward" not in self.mlp.__dict__)
+        if not mlp_unwrapped:
+            mlp_out = self.mlp(post)
             del post
-            mlp_out = comfy.ops.linear_input_act(self.mlp.down, gu, "swiglu")
-            del gu
             x = x.addcmul_(mlp_out, postgate.to(dtype))
             del mlp_out
         else:
-            g = self.mlp.gate(post)
-            u = self.mlp.up(post)
-            del post
-            g = fused_silu_mul_inplace(g, u, use_triton=config.KREA2_USE_TRITON)
-            del u
-            mlp_out = self.mlp.down(g)
-            del g
-            x = x.addcmul_(mlp_out, postgate.to(dtype))
-            del mlp_out
+            gu = None
+            if config.USE_COMBINED_LINEAR and hasattr(self.mlp, "combined_gate_up"):
+                gu = self.mlp.combined_gate_up.forward(post)
+
+            if gu is not None and gu is not NotImplemented:
+                del post
+                mlp_out = comfy.ops.linear_input_act(self.mlp.down, gu, "swiglu")
+                del gu
+                x = x.addcmul_(mlp_out, postgate.to(dtype))
+                del mlp_out
+            else:
+                g = self.mlp.gate(post)
+                u = self.mlp.up(post)
+                del post
+                g = fused_silu_mul_inplace(g, u, use_triton=config.KREA2_USE_TRITON)
+                del u
+                mlp_out = self.mlp.down(g)
+                del g
+                x = x.addcmul_(mlp_out, postgate.to(dtype))
+                del mlp_out
 
         return x
 
     def fast_last_forward(self, x, tvec):
-        if comfy.model_management.in_training or not x.is_cuda or x.dtype not in (torch.float16, torch.bfloat16):
+        if (
+            comfy.model_management.in_training
+            or torch.is_grad_enabled()
+            or not x.is_cuda
+            or x.dtype not in (torch.float16, torch.bfloat16)
+            or has_forward_hooks(self.norm)
+        ):
             return orig_last_forward(self, x, tvec)
         dtype = x.dtype
         scale, shift = self.modulation(tvec)
@@ -344,7 +368,7 @@ def install() -> bool:
         return self.linear(x_norm)
 
     def fast_dit_forward(self, x, timesteps, context, attention_mask=None, ref_latents=None, transformer_options={}, **kwargs):
-        if comfy.model_management.in_training or not x.is_cuda:
+        if comfy.model_management.in_training or torch.is_grad_enabled() or not x.is_cuda:
             return orig_dit_forward(
                 self, x, timesteps, context, attention_mask=attention_mask,
                 ref_latents=ref_latents, transformer_options=transformer_options, **kwargs,
@@ -423,7 +447,7 @@ def install() -> bool:
             del txtpos, imgpos
             freqs = self.pe_embedder(pos)
             del pos
-        elif config.KREA2_CACHE_PE:
+        elif config.KREA2_CACHE_PE and not has_forward_hooks(self.pe_embedder):
             pe_key = (int(bs), int(txtlen), int(h_), int(w_), tuple(ref_shapes), str(device))
             pe_cache = getattr(self, "_rtx3050_pe_cache", None)
             if pe_cache is None:
