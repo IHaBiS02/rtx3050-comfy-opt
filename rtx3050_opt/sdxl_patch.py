@@ -76,24 +76,30 @@ def install() -> bool:
             to["_rtx3050_ctx_id"] = resolve_pass_ctx_id(self, context, _MAX_KV_ENTRIES)
             to["_rtx3050_ctx_ref"] = context
 
-        # Scope BOTH cudnn.benchmark and allow_fp16_accumulation inside try/finally
-        # (protects against exceptions thrown by either setter during sequential execution)
+        # Scope BOTH cudnn.benchmark and allow_fp16_accumulation inside nested try/finally
+        # so even a failure while restoring allow_fp16_accumulation still restores cudnn.benchmark.
         prev_cudnn = torch.backends.cudnn.benchmark
         set_cudnn = config.SDXL_CUDNN_BENCHMARK and not prev_cudnn
         prev_acc = getattr(torch.backends.cuda.matmul, "allow_fp16_accumulation", False)
         set_acc = config.SDXL_SCOPED_FP16_ACC and x.dtype == torch.float16 and not prev_acc
+        did_cudnn = False
+        did_acc = False
 
         try:
             if set_cudnn:
                 torch.backends.cudnn.benchmark = True
+                did_cudnn = True
             if set_acc:
                 torch.backends.cuda.matmul.allow_fp16_accumulation = True
+                did_acc = True
             return orig_unet_forward(self, x, timesteps=timesteps, context=context, y=y, control=control, transformer_options=to, **kwargs)
         finally:
-            if set_acc:
-                torch.backends.cuda.matmul.allow_fp16_accumulation = prev_acc
-            if set_cudnn:
-                torch.backends.cudnn.benchmark = prev_cudnn
+            try:
+                if did_acc:
+                    torch.backends.cuda.matmul.allow_fp16_accumulation = prev_acc
+            finally:
+                if did_cudnn:
+                    torch.backends.cudnn.benchmark = prev_cudnn
 
     def fast_geglu_forward(self, x):
         if comfy.model_management.in_training or not config.SDXL_USE_TRITON or not x.is_cuda:

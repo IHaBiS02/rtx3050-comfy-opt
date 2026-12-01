@@ -40,7 +40,11 @@ _MAX_KV_VRAM_BYTES = 384 * 1024 * 1024
 
 
 def _has_forward_hooks(mod: nn.Module) -> bool:
-    return bool(getattr(mod, "_forward_hooks", None)) or bool(getattr(mod, "_forward_pre_hooks", None))
+    """Return True if `mod` or any child submodule has forward or pre-forward hooks."""
+    for sub in mod.modules():
+        if getattr(sub, "_forward_hooks", None) or getattr(sub, "_forward_pre_hooks", None):
+            return True
+    return False
 
 
 def install() -> bool:
@@ -328,7 +332,7 @@ def install() -> bool:
         if residual_dtype != compute_dtype:
             norm_x = norm_x.to(compute_dtype)
 
-        if base_fuse_attn and not _has_forward_hooks(self.self_attn) and not _has_forward_hooks(self.self_attn.output_proj):
+        if base_fuse_attn and not _has_forward_hooks(self.self_attn):
             x_flat = _run_attn_with_residual(
                 self.self_attn, norm_x, None, rope_emb_L_1_1_D, transformer_options,
                 x_flat, gate_sa[0].reshape(-1).to(residual_dtype),
@@ -353,7 +357,7 @@ def install() -> bool:
         if residual_dtype != compute_dtype:
             norm_x = norm_x.to(compute_dtype)
 
-        if base_fuse_attn and not _has_forward_hooks(self.cross_attn) and not _has_forward_hooks(self.cross_attn.output_proj):
+        if base_fuse_attn and not _has_forward_hooks(self.cross_attn):
             x_flat = _run_attn_with_residual(
                 self.cross_attn, norm_x, crossattn_emb, rope_emb_L_1_1_D, transformer_options,
                 x_flat, gate_ca[0].reshape(-1).to(residual_dtype),
@@ -386,12 +390,7 @@ def install() -> bool:
                 args = patch(args)
             norm_x = args["x"].reshape(B * T, N, D)
 
-        if (
-            isinstance(self.mlp, p2.GPT2FeedForward)
-            and not _has_forward_hooks(self.mlp)
-            and not _has_forward_hooks(self.mlp.layer1)
-            and not _has_forward_hooks(self.mlp.layer2)
-        ):
+        if isinstance(self.mlp, p2.GPT2FeedForward) and not _has_forward_hooks(self.mlp):
             h = self.mlp.layer1(norm_x)
             del norm_x
             if config.ANIMA_GELU_TANH_FUSE:

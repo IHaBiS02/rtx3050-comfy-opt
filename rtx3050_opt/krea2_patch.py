@@ -65,7 +65,7 @@ def install() -> bool:
     import comfy.quant_ops
     import comfy.ldm.krea2.model as km
     from comfy.ldm.flux.layers import timestep_embedding
-    from comfy.ldm.flux.math import apply_rope
+    from comfy.ldm.flux.math import apply_rope, _apply_rope1
     from comfy.ldm.modules.attention import AttentionTensorContainer, optimized_attention_masked
 
     ck = comfy.quant_ops.ck
@@ -170,6 +170,7 @@ def install() -> bool:
 
         if (
             not has_attn1_patch
+            and not torch.is_grad_enabled()
             and freqs is not None
             and q.is_cuda
             and q.dtype in (torch.float16, torch.bfloat16)
@@ -179,14 +180,14 @@ def install() -> bool:
             q_blhd = q.view(B, L, self.heads, self.headdim)
             k_blhd = k.view(B, L, self.kvheads, self.headdim)
             freqs_bl1 = freqs.reshape(freqs.shape[0], freqs.shape[2], 1, freqs.shape[3], freqs.shape[4], freqs.shape[5])
-            qs = (comfy.model_management.cast_to(self.qknorm.qnorm.scale, dtype=q.dtype, device=q.device) + 1.0).detach()
-            ks = (comfy.model_management.cast_to(self.qknorm.knorm.scale, dtype=k.dtype, device=k.device) + 1.0).detach()
-            can_inplace = not torch.is_grad_enabled() and not q_blhd.requires_grad and not k_blhd.requires_grad
+            qs = comfy.model_management.cast_to(self.qknorm.qnorm.scale, dtype=q.dtype, device=q.device) + 1.0
+            ks = comfy.model_management.cast_to(self.qknorm.knorm.scale, dtype=k.dtype, device=k.device) + 1.0
+            can_inplace = not q_blhd.requires_grad and not k_blhd.requires_grad
             if can_inplace and is_split:
-                q_blhd = ck.rms_rope1_(q_blhd, freqs_bl1.detach(), qs, epsilon=self.qknorm.qnorm.eps)
-                k_blhd = ck.rms_rope1_(k_blhd, freqs_bl1.detach(), ks, epsilon=self.qknorm.knorm.eps)
+                q_blhd = ck.rms_rope1_(q_blhd, freqs_bl1.detach(), qs.detach(), epsilon=self.qknorm.qnorm.eps)
+                k_blhd = ck.rms_rope1_(k_blhd, freqs_bl1.detach(), ks.detach(), epsilon=self.qknorm.knorm.eps)
             elif can_inplace:
-                q_blhd, k_blhd = ck.rms_rope_(q_blhd, k_blhd, freqs_bl1.detach(), qs, ks, epsilon=self.qknorm.qnorm.eps)
+                q_blhd, k_blhd = ck.rms_rope_(q_blhd, k_blhd, freqs_bl1.detach(), qs.detach(), ks.detach(), epsilon=self.qknorm.qnorm.eps)
             else:
                 q_blhd, k_blhd = ck.rms_rope(q_blhd, k_blhd, freqs_bl1, qs, ks, epsilon=self.qknorm.qnorm.eps)
             q = q_blhd.transpose(1, 2)
@@ -204,7 +205,10 @@ def install() -> bool:
                     q, k, v = out_p.get("q", q), out_p.get("k", k), out_p.get("v", v)
                     freqs, mask = out_p.get("pe", freqs), out_p.get("attn_mask", mask)
             if freqs is not None:
-                q, k = apply_rope(q, k, freqs)
+                if torch.is_grad_enabled():
+                    q, k = _apply_rope1(q, freqs), _apply_rope1(k, freqs)
+                else:
+                    q, k = apply_rope(q, k, freqs)
 
         # Fall back to repeat_interleave if a custom attention override is registered
         use_gqa = (
@@ -234,6 +238,8 @@ def install() -> bool:
             for p in transformer_patches["attn1_output_patch"]:
                 out = p(out, extra_options)
             # Never mutate tensors returned by external output patches in-place
+            out = out * torch.sigmoid(gate)
+        elif torch.is_grad_enabled():
             out = out * torch.sigmoid(gate)
         else:
             out = fused_sigmoid_mul_inplace(out, gate, use_triton=config.KREA2_USE_TRITON)

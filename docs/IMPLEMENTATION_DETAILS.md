@@ -102,7 +102,7 @@
    - **구현 이유**: `Lk <= 512 and Lk != Lq`인 Cross-Attention은 `attention_pytorch`로 자동 라우팅하고, 대형 Self-Attention(`4096×4096`)만 `ck_int8`를 유지합니다.
 5. **동기화 없는 Cross-Attention `(k, v)` 비트 완전 일치 LRU 캐시 (`RTX3050_OPT_ANIMA_CACHE_KV=1`)**:
    - **원인**: 블록마다 `torch.equal()`을 호출하면 패스당 28~40회 CUDA 스트림 동기화(`cudaStreamSynchronize`)가 발생해 CPU 커널 룩어헤드와 비동기 `offload_stream`이 끊깁니다.
-   - **구현 이유**: `MiniTrainDIT._forward` 최상단에서 **패스당 딱 1회**만 `torch.equal()`로 `context`를 검증해 정수 ID(`_rtx3050_ctx_id`)를 부여하고, 각 블록은 `k_input is ctx_ref` 확인 후 O(1) 딕셔너리 조회만 수행합니다(스톨 40→1회, `PSNR = ∞ dB`).
+   - **구현 이유**: `MiniTrainDIT._forward` 최상단에서 역순 LRU로 `context`를 조회(빈 캐시 0회, 최근 항목 적중 1회, 두 번째 후보까지 비교 시 최대 2회)해 정수 ID(`_rtx3050_ctx_id`)를 부여하고, 각 블록은 `k_input is ctx_ref` 확인 후 O(1) 딕셔너리 조회만 수행합니다(스톨 40→0~2회, `PSNR = ∞ dB`).
 6. **확장성**: 블록 수(`num_blocks`)를 하드코딩하지 않으므로 28블록 Anima-2B(`1.113×`)뿐 아니라 **40블록 `Anima-2.9B`(`1.118×`)에도 자동 적용**됩니다.
 
 ---
@@ -192,7 +192,7 @@
    - **원인**: 마이크로벤치마크 결과 SDXL의 Cross-Attention(`Lk=77`)에서는 PyTorch SDPA가 `ck_int8`보다 **`1.89×` 빠르고(`0.091 vs 0.172ms`)**, `32×32` Self-Attention(`L=1024`, 60블록)에서도 SDPA가 **`1.12×` 빠르지만(`0.280 vs 0.313ms`)**, `64×64` Self-Attention(`L=4096`, 10블록)에서는 반대로 `ck_int8`가 **`1.20×` 빠릅니다(`1.752 vs 2.108ms`)**.
    - **구현 이유**: `k.shape[1] <= 256 or q.shape[1] <= 1024`면 PyTorch FlashAttention-2 SDPA로, 그 초과(`64×64+` Self-Attn)는 `ck_int8`로 자동 라우팅해 양쪽의 장점만 취했습니다.
 4. **동기화 없는 Cross-Attention (`attn2`) KV LRU 캐시 (`UNetModel.forward` + `CrossAttention.forward`)**:
-   - `UNetModel.forward` 최상단에서 **패스당 딱 1회**만 `torch.equal()`로 `context`를 검증해 `_rtx3050_ctx_id`를 부여하고, 70개 블록에서는 `context is ctx_ref` 확인 후 O(1) 딕셔너리 조회로 140개 `to_k`/`to_v` GEMM을 생략합니다(CUDA 동기화 스톨 70→1회, `B=1`/`B=2` CFG 모두 지원, LoRA/가중치 서명 검증 유지).
+   - `UNetModel.forward` 최상단에서 역순 LRU로 `context`를 조회(빈 캐시 0회, 최근 항목 적중 1회, 두 번째 후보까지 비교 시 최대 2회)해 `_rtx3050_ctx_id`를 부여하고, 70개 블록에서는 `context is ctx_ref` 확인 후 O(1) 딕셔너리 조회로 140개 `to_k`/`to_v` GEMM을 생략합니다(CUDA 동기화 스톨 70→0~2회, `B=1`/`B=2` CFG 모두 지원, LoRA/가중치 훅 무효화 유지).
 5. **`cudnn.benchmark = True` (`RTX3050_OPT_SDXL_CUDNN_BENCH=1`)**:
    - **원인**: PyTorch 기본 cuDNN 휴리스틱(`False`)은 RTX 3050 `sm_86`에서 차선 Conv2d 커널을 선택해 Warm `1.361 s/it`에 머무릅니다.
    - **구현 이유**: `cudnn.benchmark = True`는 해상도당 첫 실행 시 ~25초 탐색 비용이 있지만, 이후 모든 Warm 이미지에서 **`1.361 → 1.247 s/it` (`-4.4~4.9초/장`, `1.14×`)**를 지속적으로 절감합니다. (단발성 해상도 변경 테스트 시 `RTX3050_OPT_SDXL_CUDNN_BENCH=0`으로 끌 수 있음)
@@ -202,7 +202,7 @@
 
 ## 9. `rtx3050_opt/cache_utils.py` 및 제3자 코드 리뷰 반영 안전성 보강
 
-`scripts/test_regressions.py`의 10종 GPU 회귀 테스트로 검증된 안정성·호환성 보강 사항입니다.
+`scripts/test_regressions.py`의 11종 GPU 회귀 테스트로 검증된 안정성·호환성 보강 사항입니다.
 
 1. **캐시 수명주기 & LoRA/훅 무효화 (`cache_utils.py`)**:
    - `ModelPatcher` / `ModelPatcherDynamic`의 `patch_model`, `partially_load`, `unpatch_model`, `partially_unload`, `patch_hooks`, `unpatch_hooks`, `restore_hook_patches`에 훅을 걸어 `patches_uuid` 변경(`LoRA A → B → A`) 및 동일 UUID 내 가중치 훅 전환(`.data.copy_`) 시 단조 증가하는 `_rtx3050_hook_gen` 갱신과 함께 캐시를 즉시 무효화하고, 전체·부분 오프로딩 시 모든 `_rtx3050_*` GPU 텐서를 해제합니다.

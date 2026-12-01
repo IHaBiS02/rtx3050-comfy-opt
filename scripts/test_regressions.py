@@ -126,13 +126,16 @@ def test_3_anima_forward_hooks_full():
         use_adaln_lora=False, operations=comfy.ops.disable_weight_init,
     ).to(device=DEVICE, dtype=DTYPE).eval())
 
-    seen = {"sa": 0, "proj": 0, "mlp_ndim": None}
+    seen = {"sa": 0, "proj": 0, "drop": 0, "act": 0, "mlp_ndim": None}
     h1 = blk.self_attn.register_forward_hook(lambda m, inp, out: seen.__setitem__("sa", seen["sa"] + 1))
     h2 = blk.cross_attn.output_proj.register_forward_hook(lambda m, inp, out: seen.__setitem__("proj", seen["proj"] + 1))
+    # Also test hooks on Identity output_dropout and mlp.activation directly!
+    h_drop = blk.self_attn.output_dropout.register_forward_hook(lambda m, inp, out: seen.__setitem__("drop", seen["drop"] + 1))
+    h_act = blk.mlp.activation.register_forward_hook(lambda m, inp, out: (seen.__setitem__("act", seen["act"] + 1), out * 1.5)[1])
 
     def mlp_hook(m, inp, out):
         seen["mlp_ndim"] = inp[0].ndim
-        return out * 2.0  # verify hook return value actually propagates
+        return out * 2.0
 
     h3 = blk.mlp.register_forward_hook(mlp_hook)
 
@@ -142,14 +145,19 @@ def test_3_anima_forward_hooks_full():
     with torch.inference_mode():
         out_hooked = blk(x.clone(), emb, ctx, transformer_options={"_rtx3050_uniform_t": True})
         h3.remove()
+        h1.remove()
+        h2.remove()
+        # Only child Identity output_dropout & mlp.activation hooks remain active!
+        out_child_only = blk(x.clone(), emb, ctx, transformer_options={"_rtx3050_uniform_t": True})
+        h_drop.remove()
+        h_act.remove()
         out_plain = blk(x.clone(), emb, ctx, transformer_options={"_rtx3050_uniform_t": True})
-    h1.remove()
-    h2.remove()
 
-    assert seen["sa"] == 2 and seen["proj"] == 2, f"Hooks missed: {seen}"
+    assert seen["sa"] == 1 and seen["proj"] == 1, f"Parent/proj hooks missed: {seen}"
+    assert seen["drop"] == 2 and seen["act"] == 2, f"Child Identity dropout / mlp.activation hooks missed: {seen}"
     assert seen["mlp_ndim"] == 5, f"MLP hook received {seen['mlp_ndim']}D instead of upstream 5D!"
-    assert not torch.equal(out_hooked, out_plain), "MLP hook modified return value did not propagate!"
-    print("[PASS] 3. Anima self_attn, child output_proj, and 5D MLP hooks + return propagation verified")
+    assert not torch.equal(out_hooked, out_child_only) and not torch.equal(out_child_only, out_plain)
+    print("[PASS] 3. Anima self_attn, output_proj, Identity dropout, mlp.activation & 5D MLP hooks verified")
 
 
 def test_4_anima_dit_entry_b2_same_and_diff_timesteps():
@@ -329,7 +337,21 @@ def test_6_krea2_override_outpatch_and_pe_hit():
             return t
         _ = model(x_odd, ts, ctx, transformer_options={"patches": {"attn1_output_patch": [my_out_patch]}})
         assert torch.equal(saved[0][0], saved[0][1]), "attn1_output_patch tensor mutated in-place!"
-    print("[PASS] 6. Krea2 override, GQA fallback, attn1_output_patch, and odd-size/multi-ref PE cache verified")
+
+    # Also verify autograd gradient reaches qnorm.scale and knorm.scale when torch.enable_grad() is active!
+    attn = model.blocks[0].attn
+    attn.qknorm.qnorm.scale.requires_grad_(True)
+    attn.qknorm.knorm.scale.requires_grad_(True)
+    attn.zero_grad(set_to_none=True)
+    x_g = torch.randn(1, 16, 128, device=DEVICE, dtype=DTYPE, requires_grad=True)
+    pos_g = torch.zeros(1, 16, 3, device=DEVICE, dtype=torch.float32)
+    freqs_g = model.pe_embedder(pos_g)
+    with torch.enable_grad():
+        out_g = attn(x_g, freqs=freqs_g)
+        out_g.float().sum().backward()
+    assert attn.qknorm.qnorm.scale.grad is not None and attn.qknorm.qnorm.scale.grad.abs().sum().item() > 0
+    assert attn.qknorm.knorm.scale.grad is not None and attn.qknorm.knorm.scale.grad.abs().sum().item() > 0
+    print("[PASS] 6. Krea2 override, GQA fallback, attn1_output_patch, PE cache, and qknorm scale autograd verified")
 
 
 def test_7_moss_override_bypass():
@@ -379,15 +401,15 @@ def test_8_sdxl_scoped_flags_and_exception_recovery():
     assert torch.backends.cudnn.benchmark is True
     assert torch.backends.cuda.matmul.allow_fp16_accumulation is True
 
-    # Case C: exception inside 2nd setter still restores 1st setter (cudnn.benchmark)
+    # Case C: exception on BOTH setting AND restoring 2nd setter still restores 1st setter (cudnn.benchmark)
     torch.backends.cudnn.benchmark = False
     torch.backends.cuda.matmul.allow_fp16_accumulation = False
     orig_matmul_cls = type(torch.backends.cuda.matmul)
     orig_setattr = orig_matmul_cls.__setattr__
 
     def failing_setattr(self, name, val):
-        if name == "allow_fp16_accumulation" and val:
-            raise RuntimeError("simulated setter failure")
+        if name == "allow_fp16_accumulation":
+            raise RuntimeError("simulated setter failure on any write")
         return orig_setattr(self, name, val)
 
     try:
@@ -402,7 +424,29 @@ def test_8_sdxl_scoped_flags_and_exception_recovery():
         assert torch.backends.cudnn.benchmark is False, "cudnn.benchmark leaked on 2nd setter exception!"
     finally:
         orig_matmul_cls.__setattr__ = orig_setattr
-    print("[PASS] 8. SDXL scoped flags (False, already-True, and setter-exception recovery) verified")
+
+    # Case D: 2nd setter succeeds on True, fails when restoring False -> cudnn.benchmark STILL restored!
+    torch.backends.cudnn.benchmark = False
+    torch.backends.cuda.matmul.allow_fp16_accumulation = False
+    def failing_restore(self, name, val):
+        if name == "allow_fp16_accumulation" and not val:
+            raise RuntimeError("simulated restore failure")
+        return orig_setattr(self, name, val)
+
+    try:
+        orig_matmul_cls.__setattr__ = failing_restore
+        raised = False
+        try:
+            with torch.inference_mode():
+                _ = unet(x, timesteps=t, context=ctx)
+        except RuntimeError:
+            raised = True
+        assert raised, "Expected simulated restore failure"
+        assert torch.backends.cudnn.benchmark is False, "cudnn.benchmark leaked when restoring fp16_acc failed!"
+    finally:
+        orig_matmul_cls.__setattr__ = orig_setattr
+        torch.backends.cuda.matmul.allow_fp16_accumulation = False
+    print("[PASS] 8. SDXL scoped flags (False, already-True, setter & restore exception recovery) verified")
 
 
 def test_9_storage_nested_nfs_mount():
@@ -439,35 +483,44 @@ def test_10_regional_compile_branch_isolation_and_prior_patch():
     base = TinyBase()
     m_orig = mp.ModelPatcher(base, load_device=torch.device("cpu"), offload_device=torch.device("cpu"))
 
-    # Branch A has a pre-existing object_patch on block 0 forward (adds +10.0)
+    # Branch A has a pre-existing `.forward` object_patch (adds +10.0)
     m_branch_a = m_orig.clone()
     orig_fwd = base.diffusion_model.blocks[0].forward
     m_branch_a.add_object_patch("diffusion_model.blocks.0.forward", lambda x: orig_fwd(x) + 10.0)
+
+    # Branch C replaces the ENTIRE parent block object (`diffusion_model.blocks.0`) with scale=5.0!
+    m_branch_c = m_orig.clone()
+    replaced_block = TinyBlock()
+    replaced_block.scale = 5.0
+    m_branch_c.add_object_patch("diffusion_model.blocks.0", replaced_block)
 
     # Apply RegionalCompile (mocking torch.compile as an identity wrapper so we verify actual dispatch)
     node = nodes.RTX3050RegionalCompile()
     with patch("torch.compile", side_effect=lambda fn, **kw: (lambda x, _f=fn, _kw=kw: _f(x))):
         (m_comp_a,) = node.apply(m_branch_a, mode="default", dynamic=True)
         (m_comp_b,) = node.apply(m_orig, mode="default", dynamic=True)
+        (m_comp_c,) = node.apply(m_branch_c, mode="default", dynamic=True)
 
     x = torch.ones(4)
-    # Apply branch A -> call -> unpatch
     m_comp_a.patch_model()
     out_a = base.diffusion_model.blocks[0].forward(x)
     m_comp_a.unpatch_model()
 
-    # Apply branch B -> call -> unpatch
     m_comp_b.patch_model()
     out_b = base.diffusion_model.blocks[0].forward(x)
     m_comp_b.unpatch_model()
 
-    # Original unpatched call
+    m_comp_c.patch_model()
+    out_c = base.diffusion_model.blocks[0].forward(x)
+    m_comp_c.unpatch_model()
+
     out_orig = base.diffusion_model.blocks[0].forward(x)
 
-    assert torch.allclose(out_a, torch.full((4,), 11.0)), f"Prior object_patch lost in branch A: {out_a}"
-    assert torch.allclose(out_b, torch.ones(4)), f"Branch B polluted by branch A: {out_b}"
+    assert torch.allclose(out_a, torch.full((4,), 11.0)), f"Prior .forward patch lost in branch A: {out_a}"
+    assert torch.allclose(out_b, torch.ones(4)), f"Branch B polluted: {out_b}"
+    assert torch.allclose(out_c, torch.full((4,), 5.0)), f"Replaced parent block weights lost in branch C: {out_c}"
     assert torch.allclose(out_orig, torch.ones(4))
-    print("[PASS] 10. RTX3050RegionalCompile preserves pre-existing object_patches & isolates branches end-to-end")
+    print("[PASS] 10. RTX3050RegionalCompile preserves .forward & parent block replacements & isolates branches")
 
 
 def test_11_triton_jit_failure_fallback():
