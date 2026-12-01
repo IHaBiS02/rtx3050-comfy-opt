@@ -78,6 +78,44 @@ if TRITON_AVAILABLE:
         res = o * tl.sigmoid(g)
         tl.store(out_ptr + o_offs, res, mask=mask)
 
+    @triton.jit
+    def _situ_two_kernel(
+        hidden_ptr,
+        gate_ptr,
+        out_ptr,
+        n_elements,
+        BLOCK_SIZE: tl.constexpr,
+    ):
+        pid = tl.program_id(0)
+        offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+        mask = offs < n_elements
+        h = tl.load(hidden_ptr + offs, mask=mask).to(tl.float32)
+        g = tl.load(gate_ptr + offs, mask=mask).to(tl.float32)
+        t_g = tl.extra.cuda.libdevice.tanh(g * 0.25)
+        t_h = tl.extra.cuda.libdevice.tanh(h * 0.04)
+        res = (4.0 * t_g * tl.sigmoid(g)) * (25.0 * t_h)
+        tl.store(out_ptr + offs, res, mask=mask)
+
+    @triton.jit
+    def _situ_packed_kernel(
+        x_ptr,
+        out_ptr,
+        M,
+        F,
+        BLOCK_F: tl.constexpr,
+    ):
+        row = tl.program_id(0)
+        col_blk = tl.program_id(1)
+        cols = col_blk * BLOCK_F + tl.arange(0, BLOCK_F)
+        mask = (row < M) & (cols < F)
+        base = row * (2 * F)
+        h = tl.load(x_ptr + base + cols, mask=mask).to(tl.float32)
+        g = tl.load(x_ptr + base + F + cols, mask=mask).to(tl.float32)
+        t_g = tl.extra.cuda.libdevice.tanh(g * 0.25)
+        t_h = tl.extra.cuda.libdevice.tanh(h * 0.04)
+        res = (4.0 * t_g * tl.sigmoid(g)) * (25.0 * t_h)
+        tl.store(out_ptr + row * F + cols, res, mask=mask)
+
 
 def fused_silu_mul_inplace(gate: torch.Tensor, up: torch.Tensor, use_triton: bool = True) -> torch.Tensor:
     """Computes `gate = silu(gate) * up` in-place in a single memory pass."""
@@ -139,3 +177,47 @@ def fused_sigmoid_mul_inplace(out: torch.Tensor, gate: torch.Tensor, use_triton:
             return out
     out.mul_(torch.sigmoid(gate))
     return out
+
+
+def fused_situ(hidden: torch.Tensor, gate: torch.Tensor, use_triton: bool = True) -> torch.Tensor:
+    """Computes MOSS-Image soft-capped gated activation:
+    `(4 * tanh(gate / 4) * sigmoid(gate)) * (25 * tanh(hidden / 25))` in a single pass.
+    """
+    if (
+        use_triton
+        and TRITON_AVAILABLE
+        and hidden.is_cuda
+        and gate.is_cuda
+        and hidden.is_contiguous()
+        and gate.is_contiguous()
+        and hidden.dtype == gate.dtype
+        and hidden.shape == gate.shape
+    ):
+        out = torch.empty_like(hidden)
+        n = hidden.numel()
+        BLOCK_SIZE = 1024
+        grid = (triton.cdiv(n, BLOCK_SIZE),)
+        _situ_two_kernel[grid](hidden, gate, out, n, BLOCK_SIZE=BLOCK_SIZE)
+        return out
+    return (4.0 * torch.tanh(gate / 4.0) * torch.sigmoid(gate)) * (25.0 * torch.tanh(hidden / 25.0))
+
+
+def fused_situ_packed(x: torch.Tensor, use_triton: bool = True) -> torch.Tensor:
+    """Computes `situ` on a packed `[..., 2*F]` tensor `[hidden | gate]` in a single pass."""
+    if (
+        use_triton
+        and TRITON_AVAILABLE
+        and x.is_cuda
+        and x.is_contiguous()
+        and x.ndim >= 2
+        and (x.shape[-1] % 2 == 0)
+    ):
+        F = x.shape[-1] // 2
+        M = x.numel() // x.shape[-1]
+        out = torch.empty((*x.shape[:-1], F), device=x.device, dtype=x.dtype)
+        BLOCK_F = 1024
+        grid = (M, triton.cdiv(F, BLOCK_F))
+        _situ_packed_kernel[grid](x, out, M, F, BLOCK_F=BLOCK_F)
+        return out
+    hidden, gate = x.chunk(2, dim=-1)
+    return (4.0 * torch.tanh(gate / 4.0) * torch.sigmoid(gate)) * (25.0 * torch.tanh(hidden / 25.0))

@@ -1,0 +1,364 @@
+{
+  "name": "moss_base",
+  "unet": "moss_image_heal_int8_convrot.safetensors",
+  "width": 1024,
+  "height": 1024,
+  "steps": 16,
+  "cfg": 3.0,
+  "comfy_args": [
+    "--enable-manager",
+    "--preview-method",
+    "auto",
+    "--use-ck-attention",
+    "--fast",
+    "fp16_accumulation"
+  ],
+  "extra_env": [],
+  "runs": [
+    {
+      "run_name": "run1_cold",
+      "error": null,
+      "exec_wall_s": 84.948,
+      "cached_nodes": [],
+      "node_timings": [
+        {
+          "node_id": "3",
+          "label": "VAELoader (flux2-vae)",
+          "duration_s": 0.1497
+        },
+        {
+          "node_id": "4",
+          "label": "EmptyFlux2LatentImage (1024x1024)",
+          "duration_s": 0.0074
+        },
+        {
+          "node_id": "2",
+          "label": "CLIPLoader (qwen3.5_9b_w4a8_gptq)",
+          "duration_s": 2.194
+        },
+        {
+          "node_id": "6",
+          "label": "CLIPTextEncode (Neg)",
+          "duration_s": 10.6588
+        },
+        {
+          "node_id": "5",
+          "label": "CLIPTextEncode (Pos)",
+          "duration_s": 2.8557
+        },
+        {
+          "node_id": "1",
+          "label": "UNETLoader (moss_image_heal_int8_convrot.safetensors)",
+          "duration_s": 0.0955
+        },
+        {
+          "node_id": "7",
+          "label": "KSampler (16st cfg=3.0 euler/simple)",
+          "duration_s": 66.4526
+        },
+        {
+          "node_id": "8",
+          "label": "VAEDecode",
+          "duration_s": 2.1611
+        }
+      ],
+      "sampler_steps": {
+        "7": {
+          "label": "KSampler (16st cfg=3.0 euler/simple)",
+          "node_duration_s": 66.4526,
+          "max_steps": 16,
+          "inter_step_s": [
+            2.1328,
+            3.898,
+            3.9017,
+            3.9184,
+            3.9285,
+            3.9476,
+            3.9393,
+            3.9369,
+            3.9462,
+            3.9435,
+            3.9382,
+            3.9347,
+            3.9257,
+            3.9378,
+            3.935
+          ],
+          "steady_step_median_s": 3.936,
+          "steady_step_avg_s": 3.9308,
+          "overall_s_per_step": 4.1533
+        }
+      },
+      "telemetry_all": {
+        "count": 340,
+        "gpu_util_pct": {
+          "avg": 82.57,
+          "median": 100.0,
+          "max": 100.0
+        },
+        "mem_util_pct": {
+          "avg": 76.77,
+          "median": 97.0,
+          "max": 100.0
+        },
+        "vram_used_mib": {
+          "avg": 3081.36,
+          "median": 3459.0,
+          "max": 3597.0
+        },
+        "power_w": {
+          "avg": 37.26,
+          "median": 43.19,
+          "max": 45.39
+        },
+        "temp_c": {
+          "avg": 64.34,
+          "median": 69.31,
+          "max": 71.31
+        },
+        "sm_mhz": {
+          "avg": 1310.04,
+          "median": 1267.0,
+          "max": 1687.0
+        },
+        "proc_rss_mib": {
+          "avg": 10714.89,
+          "median": 11821.79,
+          "max": 13210.5
+        },
+        "proc_swap_mib": {
+          "avg": 217.19,
+          "median": 0.0,
+          "max": 770.5
+        },
+        "sys_mem_avail_mib": {
+          "avg": 10714.07,
+          "median": 9244.54,
+          "max": 20059.25
+        },
+        "sys_swap_used_mib": {
+          "avg": 15932.71,
+          "median": 15870.88,
+          "max": 16428.11
+        },
+        "proc_majflt_delta": 2706
+      },
+      "telemetry_samplers": {
+        "count": 266,
+        "gpu_util_pct": {
+          "avg": 95.01,
+          "median": 100.0,
+          "max": 100.0
+        },
+        "mem_util_pct": {
+          "avg": 88.92,
+          "median": 98.0,
+          "max": 100.0
+        },
+        "vram_used_mib": {
+          "avg": 3363.05,
+          "median": 3459.0,
+          "max": 3523.0
+        },
+        "power_w": {
+          "avg": 42.35,
+          "median": 43.31,
+          "max": 45.39
+        },
+        "temp_c": {
+          "avg": 67.98,
+          "median": 69.8,
+          "max": 71.31
+        },
+        "sm_mhz": {
+          "avg": 1300.26,
+          "median": 1260.0,
+          "max": 1680.0
+        },
+        "proc_rss_mib": {
+          "avg": 12050.99,
+          "median": 12225.28,
+          "max": 13210.5
+        },
+        "proc_swap_mib": {
+          "avg": 251.09,
+          "median": 0.04,
+          "max": 678.82
+        },
+        "sys_mem_avail_mib": {
+          "avg": 9278.61,
+          "median": 9117.77,
+          "max": 14518.97
+        },
+        "sys_swap_used_mib": {
+          "avg": 16013.41,
+          "median": 15973.22,
+          "max": 16428.11
+        },
+        "proc_majflt_delta": 102
+      }
+    },
+    {
+      "run_name": "run2_warm",
+      "error": null,
+      "exec_wall_s": 64.958,
+      "cached_nodes": [
+        "1",
+        "2",
+        "3",
+        "4",
+        "5",
+        "6"
+      ],
+      "node_timings": [
+        {
+          "node_id": "7",
+          "label": "KSampler (16st cfg=3.0 euler/simple)",
+          "duration_s": 63.6346
+        },
+        {
+          "node_id": "8",
+          "label": "VAEDecode",
+          "duration_s": 1.0228
+        }
+      ],
+      "sampler_steps": {
+        "7": {
+          "label": "KSampler (16st cfg=3.0 euler/simple)",
+          "node_duration_s": 63.6346,
+          "max_steps": 16,
+          "inter_step_s": [
+            2.1611,
+            3.9419,
+            4.0076,
+            3.8952,
+            3.9555,
+            3.956,
+            3.9639,
+            3.9581,
+            3.9582,
+            3.9715,
+            3.9616,
+            3.9675,
+            3.9589,
+            3.9706,
+            3.9697
+          ],
+          "steady_step_median_s": 3.9603,
+          "steady_step_avg_s": 3.9597,
+          "overall_s_per_step": 3.9772
+        }
+      },
+      "telemetry_all": {
+        "count": 260,
+        "gpu_util_pct": {
+          "avg": 99.18,
+          "median": 100.0,
+          "max": 100.0
+        },
+        "mem_util_pct": {
+          "avg": 93.5,
+          "median": 99.0,
+          "max": 100.0
+        },
+        "vram_used_mib": {
+          "avg": 3473.55,
+          "median": 3469.0,
+          "max": 3597.0
+        },
+        "power_w": {
+          "avg": 43.29,
+          "median": 43.36,
+          "max": 45.39
+        },
+        "temp_c": {
+          "avg": 70.62,
+          "median": 71.19,
+          "max": 72.5
+        },
+        "sm_mhz": {
+          "avg": 1257.83,
+          "median": 1252.0,
+          "max": 1672.0
+        },
+        "proc_rss_mib": {
+          "avg": 11948.22,
+          "median": 11862.97,
+          "max": 12396.11
+        },
+        "proc_swap_mib": {
+          "avg": 1099.97,
+          "median": 1184.95,
+          "max": 1184.96
+        },
+        "sys_mem_avail_mib": {
+          "avg": 8758.0,
+          "median": 8830.15,
+          "max": 8934.17
+        },
+        "sys_swap_used_mib": {
+          "avg": 16558.84,
+          "median": 16644.41,
+          "max": 16756.18
+        },
+        "proc_majflt_delta": 23
+      },
+      "telemetry_samplers": {
+        "count": 254,
+        "gpu_util_pct": {
+          "avg": 99.56,
+          "median": 100.0,
+          "max": 100.0
+        },
+        "mem_util_pct": {
+          "avg": 94.09,
+          "median": 99.0,
+          "max": 100.0
+        },
+        "vram_used_mib": {
+          "avg": 3477.44,
+          "median": 3469.0,
+          "max": 3533.0
+        },
+        "power_w": {
+          "avg": 43.42,
+          "median": 43.37,
+          "max": 45.39
+        },
+        "temp_c": {
+          "avg": 70.62,
+          "median": 71.16,
+          "max": 72.31
+        },
+        "sm_mhz": {
+          "avg": 1252.18,
+          "median": 1252.0,
+          "max": 1672.0
+        },
+        "proc_rss_mib": {
+          "avg": 11948.11,
+          "median": 11862.95,
+          "max": 12396.11
+        },
+        "proc_swap_mib": {
+          "avg": 1100.05,
+          "median": 1184.95,
+          "max": 1184.96
+        },
+        "sys_mem_avail_mib": {
+          "avg": 8758.35,
+          "median": 8830.56,
+          "max": 8934.17
+        },
+        "sys_swap_used_mib": {
+          "avg": 16559.84,
+          "median": 16644.5,
+          "max": 16756.18
+        },
+        "proc_majflt_delta": 9
+      }
+    }
+  ],
+  "server_startup_s": 19.56,
+  "saved_image": "/home/justpain02/distrobox/comfyui-home/.gemini/antigravity-cli/brain/c84208ae-155f-4962-bf06-3933589b61d3/scratch/moss_bench/moss_base.png"
+}

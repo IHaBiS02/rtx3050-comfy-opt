@@ -24,6 +24,10 @@ KREA2_USE_TRITON = _env_bool("RTX3050_OPT_TRITON", True)
 KREA2_NATIVE_GQA = _env_bool("RTX3050_OPT_KREA2_GQA", True)
 KREA2_FUSE_RESIDUAL = _env_bool("RTX3050_OPT_KREA2_RESIDUAL", True)
 ANIMA_FUSE_RESIDUAL = _env_bool("RTX3050_OPT_ANIMA_RESIDUAL", True)
+PATCH_MOSS = _env_bool("RTX3050_OPT_MOSS", True)
+MOSS_CACHE_TEXT_EMBEDDER = _env_bool("RTX3050_OPT_MOSS_CACHE_TE", True)
+MOSS_CACHE_ROPE = _env_bool("RTX3050_OPT_MOSS_CACHE_ROPE", True)
+MOSS_USE_TRITON = _env_bool("RTX3050_OPT_TRITON", True)
 # CombinedLinear + block-level prefetch pins 2 full blocks + 406MB combined SwiGLU output,
 # causing VBAR eviction stalls on 4GB VRAM (Krea2 76.5s -> 102.9s, GPU util 96.8% -> 80.5%).
 # Kept opt-in (default False) for higher-VRAM GPUs (>= 8GB).

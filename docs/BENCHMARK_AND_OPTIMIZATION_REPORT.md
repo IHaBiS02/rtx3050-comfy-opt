@@ -99,7 +99,26 @@
 
 ---
 
-## 4. ComfyUI 확장 인터셉트 가능성 및 아키텍처 결론
+## 4. MOSS-Image-heal (`1024×1024`, 16 steps, CFG 3.0, `euler/simple`) A/B 결과
+
+- **모델 구성**: `moss_image_heal_int8_convrot.safetensors` (5.1 GiB, fused QKV, INT8 ConvRot) + `qwen3.5_9b_w4a8_gptq.safetensors` (6.9 GiB) + `flux2-vae.safetensors` (321 MiB)
+- **45W Roofline**: 1 패스 `48.50 TFLOPS` (42블록 GEMM `39.57 TF` + Attention `8.93 TF`), 순수 상주 커널 하한 **`1.75 s/pass`**.
+
+| 구성 | 옵션 | Cold (s) | **Warm (s)** | Sampler (s) | Steady (s/it) | 패스당 (s) | Peak RSS | Available RAM(중앙) | Warm Major Faults |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **Baseline** | `--use-ck-attention --fast fp16_accumulation` | 84.95 | **64.96** | 63.63 | 3.960 | 1.980 | 12.9 GiB | 8.6 GiB | 23 |
+| `moss_existing_ext` | 기존 확장 (`moss_patch` 미적용) | 81.15 | **66.14** | 63.86 | 3.977 | 1.989 | 3.3 GiB | 18.5 GiB | 13 |
+| **`moss_opt`** | **확장 + `moss_patch` (`te_cache` + `rope_cache` + Triton `fused_situ`)** | **76.06** (`1.12×`) | **63.14** (`1.03×`) | **61.58** | **3.814** (`1.04×`) | **1.907** (하한의 **91.8%**) | **3.2 GiB** | **18.5 GiB** | **4** |
+
+### MOSS-Image 핵심 발견
+1. **기본 ComfyUI 0.44.0의 높은 기본 최적화 수준**: `comfy/ldm/moss_image/model.py`는 이미 `ck.rms_adaln`, `ck.rms_rope_split_half`, `fused_qkv`, `ffn_up_gate`, `linear_input_act(..., "situ")`, 블록 프리페치 + `malloc_graph`를 기본 내장해 Baseline부터 45W 순수 커널 하한의 88.4%를 달성합니다.
+2. **`TextEmbedder` 정확 캐싱 (`moss_patch.py`)**: `timestep`과 무관한 475 MB BF16 `TextEmbedder`가 매 패스마다 PCIe로 스트리밍되어 ~90 ms/pass + VRAM 축출을 유발하던 병목을 `torch.equal` + 가중치/LoRA 서명 기반 LRU 캐시로 제거(`max_diff = 0.0`, `cosine = 1.0`). `rope` 캐싱(`-3.2 ms/pass`)과 합쳐 패스당 **-73~95 ms** 절감(50스텝 CFG 3 기준 ~7.5~9.5초 단축), 45W 커널 하한 효율 **88.4% → 91.8%**.
+3. **Triton `fused_situ` 커널 (`6.71×` 가속)**: 비양자화 BF16/FP16 MOSS 체크포인트 및 `TextBlock`에서 9개 PyTorch 커널로 실행되던 `situ`를 단일 Triton 패스로 융합(`13.06 ms → 1.95 ms`, BF16 모델 기준 패스당 **-467 ms** 절감).
+4. **메모리 압박 해소 및 화질**: Peak RSS **`12.9 → 3.2 GiB`** (-9.7 GiB), 가용 RAM **`8.6 → 18.5 GiB`**, Cold **`-8.9초`**, 출력 이미지 유사도 **`GlobalSSIM 0.9773`**(육안 동일).
+
+---
+
+## 5. ComfyUI 확장 인터셉트 가능성 및 아키텍처 결론
 
 **결론: `ComfyUI/` 소스를 단 한 줄도 수정하지 않고, 외부 ComfyUI 확장(`--extra-model-paths-config`)만으로 런타임 연산 인터셉트 및 커널 융합이 완벽하게 가능합니다.**
 
@@ -108,4 +127,5 @@
   1. `comfy.storage.fast_storage`: btrfs/컨테이너 `/proc/self/mountinfo` 기반 NVMe 자동 판별 (`--disable-pinned-memory` 시 활성).
   2. `comfy.ldm.cosmos.predict2.{Block, FinalLayer, Attention, torch_attention_op}`: Anima 블록 포워드 가로채기.
   3. `comfy.ldm.krea2.model.{SingleStreamBlock, Attention, LastLayer}`: Krea2 블록/어텐션 포워드 가로채기.
+  4. `comfy.ldm.moss_image.model.{MOSSImage.rope, TextEmbedder.forward, situ}` & `comfy.ops.INPUT_ACT_EAGER["situ"]`: MOSS-Image 캐싱 및 Triton `situ` 융합.
 - **안전성**: 학습 모드(`in_training`), 비-CUDA 텐서, `timestep_zero_index`, 커스텀 `attn1_patch` 등 예외 경로는 자동으로 ComfyUI 원본 메서드로 폴백합니다.
