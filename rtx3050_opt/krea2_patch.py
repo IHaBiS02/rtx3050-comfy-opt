@@ -1,19 +1,19 @@
 """Runtime optimization patch for Krea 2 SingleStreamDiT (comfy.ldm.krea2.model).
 
 Optimizations applied transparently without modifying ComfyUI source files:
-  1. Bit-exact LRU cache for `txtfusion + txtmlp` (~794 MB of weights) and `pe_embedder`:
-     - Both depend only on `(context)` / `(resolution, txtlen)`, never on `x` or `timestep`.
-     - Eliminates ~794 MB/pass of PCIe Gen4 x4 weight streaming + 4 Transformer blocks +
-       VBAR eviction of DiT blocks on 4GB VRAM (`max_diff = 0.0`, `PSNR = inf`).
+  1. Bit-exact reverse-LRU cache for `txtfusion + txtmlp` (~794 MB of weights) and `pe_embedder`:
+     - Tracks `ModelPatcher.patches_uuid`, bypasses on opaque hooks / `optimized_attention_override`,
+       enforces byte budgets (48 MiB text, 16 MiB PE), and clears on model offload.
+     - Skips `img_ids` / `txtpos` tensor creation completely on PE cache hits.
   2. Fused CUDA `comfy_kitchen.rms_adaln` replacing FP32-cast RMSNorm + `(1+scale)*norm + shift`.
   3. Fused CUDA in-place `comfy_kitchen.rms_rope_` / `rms_rope1_` replacing FP32-cast QKNorm + RoPE.
-  4. Native GQA (`enable_gqa=True`) removing `k.repeat_interleave(4)` & `v.repeat_interleave(4)`.
-  5. Custom Triton fused in-place `silu_mul_inplace` and strided `sigmoid_mul_inplace`.
+  4. Native GQA (`enable_gqa=True`) removing `k.repeat_interleave(4)` & `v.repeat_interleave(4)`
+     (automatically falls back to `repeat_interleave` when `optimized_attention_override` is active).
+  5. Custom Triton fused in-place `silu_mul_inplace` and strided `sigmoid_mul_inplace`
+     (uses out-of-place `out * torch.sigmoid(gate)` when `attn1_output_patch` is active).
   6. Selective GEMM epilogue residual fusion:
-     - Enabled on `attn.wo` (`K=4096`, +7-15% faster) for both `B=1` and CFG-batched `B>=2`
-       whenever all batch items share the same timestep (`uniform_t=True`).
-     - Disabled on `mlp.down` (`K=14336`), where INT8 ConvRot epilogue fusion drops out of
-       fast split-K GEMM (-7.05 ms/block regression); uses in-place `x.addcmul_()` instead.
+     - Enabled on `attn.wo` (`K=4096`) for both `B=1` and CFG-batched `B>=2` (`uniform_t=True`).
+     - Disabled on `mlp.down` (`K=14336`) to avoid split-K regression (-7.05 ms/block).
   7. Optional `comfy.ops.CombinedLinear` + block-level `comfy.model_prefetch` (opt-in for >=8GB VRAM).
 """
 
@@ -23,6 +23,7 @@ import torch
 from einops import rearrange
 
 from . import config
+from .cache_utils import build_weight_signature
 from .triton_kernels import fused_sigmoid_mul_inplace, fused_silu_mul_inplace
 
 logger = logging.getLogger("rtx3050_comfy_opt")
@@ -32,22 +33,24 @@ _MAX_TXT_ENTRIES = 2
 _MAX_TXT_INPUT_BYTES = 32 * 1024 * 1024
 _MAX_TXT_CACHE_BYTES = 48 * 1024 * 1024
 _MAX_PE_ENTRIES = 4
+_MAX_PE_CACHE_BYTES = 16 * 1024 * 1024
 
 
-def _krea2_txt_weight_signature(txtfusion, txtmlp) -> tuple:
-    sig = []
-    for root in (txtfusion, txtmlp):
-        for p in root.parameters():
-            ver = 0 if p.is_inference() else p._version
-            sig.append((id(p), ver))
-        for m in root.modules():
-            wf = getattr(m, "weight_function", None)
-            bf = getattr(m, "bias_function", None)
-            if wf:
-                sig.append(("wf", id(m), tuple(id(f) for f in wf)))
-            if bf:
-                sig.append(("bf", id(m), tuple(id(f) for f in bf)))
-    return tuple(sig)
+def _patchify_img_only(patch: int, x: torch.Tensor):
+    """Patchify `x` without allocating `img_ids` (used when PE cache hits)."""
+    import comfy.ldm.common_dit
+    x = comfy.ldm.common_dit.pad_to_patch_size(x, (patch, patch))
+    h, w = x.shape[-2] // patch, x.shape[-1] // patch
+    img = rearrange(x, "b c (h ph) (w pw) -> b (h w) (c ph pw)", ph=patch, pw=patch)
+    return img, h, w
+
+
+def _build_img_ids(h: int, w: int, bs: int, device, index: int = 0) -> torch.Tensor:
+    img_ids = torch.zeros(h, w, 3, device=device, dtype=torch.float32)
+    img_ids[..., 0] = index
+    img_ids[..., 1] = torch.arange(h, device=device, dtype=torch.float32)[:, None]
+    img_ids[..., 2] = torch.arange(w, device=device, dtype=torch.float32)[None, :]
+    return img_ids.reshape(1, h * w, 3).repeat(bs, 1, 1)
 
 
 def install() -> bool:
@@ -93,6 +96,7 @@ def install() -> bool:
             or not context.is_cuda
             or transformer_options.get("patches")
             or transformer_options.get("patches_replace")
+            or "optimized_attention_override" in transformer_options
         ):
             out = self.txtfusion(context, mask=None, transformer_options=transformer_options)
             return self.txtmlp(out)
@@ -102,7 +106,13 @@ def install() -> bool:
             out = self.txtfusion(context, mask=None, transformer_options=transformer_options)
             return self.txtmlp(out)
 
-        wsig = _krea2_txt_weight_signature(self.txtfusion, self.txtmlp)
+        patch_uuid = getattr(self, "_rtx3050_patch_uuid", None)
+        mods = list(self.txtfusion.modules()) + list(self.txtmlp.modules())
+        wsig = build_weight_signature(mods, patch_uuid)
+        if wsig is None:
+            out = self.txtfusion(context, mask=None, transformer_options=transformer_options)
+            return self.txtmlp(out)
+
         cache = getattr(self, "_rtx3050_txt_cache", None)
         cached_wsig = getattr(self, "_rtx3050_txt_wsig", None)
         if cache is None or cached_wsig != wsig:
@@ -110,7 +120,8 @@ def install() -> bool:
             self._rtx3050_txt_cache = cache
             self._rtx3050_txt_wsig = wsig
 
-        for idx, (c_in, c_out, c_bytes) in list(cache.items()):
+        # Reverse-LRU: check most-recently-used entry first
+        for idx, (c_in, c_out, c_bytes) in reversed(list(cache.items())):
             if (
                 c_in.shape == context.shape
                 and c_in.dtype == context.dtype
@@ -192,7 +203,12 @@ def install() -> bool:
             if freqs is not None:
                 q, k = apply_rope(q, k, freqs)
 
-        use_gqa = config.KREA2_NATIVE_GQA and (self.kvheads != self.heads)
+        # Fall back to repeat_interleave if a custom attention override is registered
+        use_gqa = (
+            config.KREA2_NATIVE_GQA
+            and (self.kvheads != self.heads)
+            and ("optimized_attention_override" not in transformer_options)
+        )
         if (self.kvheads != self.heads) and not use_gqa:
             rep = self.heads // self.kvheads
             k = k.repeat_interleave(rep, dim=1)
@@ -214,8 +230,10 @@ def install() -> bool:
             extra_options = transformer_options.copy()
             for p in transformer_patches["attn1_output_patch"]:
                 out = p(out, extra_options)
-
-        out = fused_sigmoid_mul_inplace(out, gate, use_triton=config.KREA2_USE_TRITON)
+            # Never mutate tensors returned by external output patches in-place
+            out = out * torch.sigmoid(gate)
+        else:
+            out = fused_sigmoid_mul_inplace(out, gate, use_triton=config.KREA2_USE_TRITON)
         del gate
         if qkvg is not None:
             del qkvg
@@ -330,9 +348,12 @@ def install() -> bool:
             x = x.reshape(b5 * t5, c5, h5, w5)
         bs, _, h_orig, w_orig = x.shape
         patch = self.patch
+        device = x.device
 
-        # Check once per pass whether all batch elements share the same timestep (standard CFG)
-        if bs == 1:
+        # Skip timestep sync completely when residual fusion is disabled or bs == 1
+        if not config.KREA2_FUSE_RESIDUAL:
+            uniform_t = False
+        elif bs == 1:
             uniform_t = True
         else:
             t_flat = timesteps.reshape(-1)
@@ -340,26 +361,25 @@ def install() -> bool:
         transformer_options["_rtx3050_uniform_t"] = uniform_t
 
         context = self._unpack_context(context)
-        img, imgpos, h_, w_ = self.process_img(x)
+        # Patchify without allocating img_ids yet so PE cache hits skip ID creation entirely
+        img, h_, w_ = _patchify_img_only(patch, x)
         img_tokens = img.shape[1]
         timestep_zero_index = None
         ref_shapes = []
         ref_method = kwargs.get("ref_latents_method", self.default_ref_method)
         if ref_method is not None and ref_latents is not None and len(ref_latents) > 0:
-            ref_tokens, ref_pos, ref_num_tokens = [], [], []
-            for index, ref in enumerate(ref_latents, 1):
+            ref_tokens, ref_num_tokens = [], []
+            for ref in ref_latents:
                 if ref.ndim == 5:
                     rb, rc, rt, rh5, rw5 = ref.shape
                     ref = ref.reshape(rb * rt, rc, rh5, rw5)
                 ref = comfy.utils.repeat_to_batch_size(ref, bs)
-                kontext, kontext_ids, rh_, rw_ = self.process_img(ref, index=index)
+                kontext, rh_, rw_ = _patchify_img_only(patch, ref)
                 ref_tokens.append(kontext)
-                ref_pos.append(kontext_ids)
                 ref_num_tokens.append(kontext.shape[1])
                 ref_shapes.append((int(rh_), int(rw_)))
             img = torch.cat([img] + ref_tokens, dim=1)
-            imgpos = torch.cat([imgpos] + ref_pos, dim=1)
-            del ref_tokens, ref_pos
+            del ref_tokens
             if ref_method == "index_timestep_zero":
                 timestep_zero_index = img_tokens
             transformer_options["reference_image_num_tokens"] = ref_num_tokens
@@ -372,13 +392,19 @@ def install() -> bool:
             tvec = torch.cat((tvec, self.tproj(t0)), dim=0)
 
         context = _run_cached_text_encoder(self, context, transformer_options)
-
         txtlen = context.shape[1]
-        device = context.device
 
         patches = transformer_options.get("patches", {})
         has_post_input = "post_input" in patches
+
+        def _make_imgpos():
+            pos_list = [_build_img_ids(h_, w_, bs, device, index=0)]
+            for idx, (rh_, rw_) in enumerate(ref_shapes, 1):
+                pos_list.append(_build_img_ids(rh_, rw_, bs, device, index=idx))
+            return pos_list[0] if len(pos_list) == 1 else torch.cat(pos_list, dim=1)
+
         if has_post_input:
+            imgpos = _make_imgpos()
             txtpos = torch.zeros(bs, txtlen, 3, device=device, dtype=torch.float32)
             for p in patches["post_input"]:
                 out = p({"img": img, "txt": context, "img_ids": imgpos, "txt_ids": txtpos, "transformer_options": transformer_options})
@@ -394,20 +420,26 @@ def install() -> bool:
             if pe_cache is None:
                 pe_cache = OrderedDict()
                 self._rtx3050_pe_cache = pe_cache
-            freqs = pe_cache.get(pe_key)
-            if freqs is not None:
+            hit = pe_cache.get(pe_key)
+            if hit is not None:
                 pe_cache.move_to_end(pe_key)
-                del imgpos
+                freqs = hit[0]
             else:
+                imgpos = _make_imgpos()
                 txtpos = torch.zeros(bs, txtlen, 3, device=device, dtype=torch.float32)
                 pos = torch.cat((txtpos, imgpos), dim=1)
                 del txtpos, imgpos
                 freqs = self.pe_embedder(pos)
                 del pos
-                pe_cache[pe_key] = freqs
-                while len(pe_cache) > _MAX_PE_ENTRIES:
-                    pe_cache.popitem(last=False)
+                f_bytes = freqs.numel() * freqs.element_size()
+                if f_bytes <= _MAX_PE_CACHE_BYTES:
+                    pe_cache[pe_key] = (freqs, f_bytes)
+                    total_bytes = sum(v[1] for v in pe_cache.values())
+                    while len(pe_cache) > _MAX_PE_ENTRIES or total_bytes > _MAX_PE_CACHE_BYTES:
+                        _, evicted = pe_cache.popitem(last=False)
+                        total_bytes -= evicted[1]
         else:
+            imgpos = _make_imgpos()
             txtpos = torch.zeros(bs, txtlen, 3, device=device, dtype=torch.float32)
             pos = torch.cat((txtpos, imgpos), dim=1)
             del txtpos, imgpos

@@ -197,3 +197,19 @@
    - **원인**: PyTorch 기본 cuDNN 휴리스틱(`False`)은 RTX 3050 `sm_86`에서 차선 Conv2d 커널을 선택해 Warm `1.361 s/it`에 머무릅니다.
    - **구현 이유**: `cudnn.benchmark = True`는 해상도당 첫 실행 시 ~25초 탐색 비용이 있지만, 이후 모든 Warm 이미지에서 **`1.361 → 1.247 s/it` (`-4.4~4.9초/장`, `1.14×`)**를 지속적으로 절감합니다. (단발성 해상도 변경 테스트 시 `RTX3050_OPT_SDXL_CUDNN_BENCH=0`으로 끌 수 있음)
 6. **예측 방식 무관 범용성**: $\epsilon$-pred (`Animagine XL 4.0`), v-pred (`NoobAI-XL-Vpred-v1.0`), Flow Matching (`nyaflow-xl-alpha`) 모두 동일한 `UNetModel`·`BasicTransformerBlock`을 쓰므로 **3종 모두 동일하게 `1.13~1.14×` 가속 (`SSIM 0.976~0.9985`)**이 적용됩니다.
+
+---
+
+## 9. `rtx3050_opt/cache_utils.py` 및 제3자 코드 리뷰 반영 안전성 보강
+
+`scripts/test_regressions.py`의 10종 GPU 회귀 테스트로 검증된 안정성·호환성 보강 사항입니다.
+
+1. **캐시 수명주기 & LoRA 무효화 (`cache_utils.py`)**:
+   - `ModelPatcher.patch_model` / `unpatch_model` 및 `ModelPatcherDynamic.partially_load` / `unpatch_model`에 훅을 걸어 `patches_uuid` 변경(`LoRA A → B → A` 포함) 시 즉시 캐시를 무효화하고, 모델 언로드(`unpatch_weights=True`) 시 모든 `_rtx3050_*` GPU 텐서를 해제합니다.
+   - `weight_function` / `bias_function`에 ComfyUI `LowVramPatch`가 아닌 불투명한 제3자 동적 callable이 붙어 있으면 캐시를 자동 우회합니다.
+   - 2-entry LRU를 **역순(`reversed`)**으로 탐색해 최근 사용 항목을 1회 `torch.equal`로 즉시 적중시키며, 모델별 VRAM 바이트 예산(Anima KV 384 MiB, SDXL KV 128 MiB, Krea2 Text 48 MiB, MOSS TE 16 MiB, PE/RoPE 16 MiB)을 적용합니다.
+2. **모델별 엣지 케이스 가드**:
+   - **Anima**: `output_dropout`이 `nn.Identity`가 아닌 경우(`dropout > 1e-4`)에도 `residual.addcmul_()`로 잔차를 보존하며, `emb_B_T_D.shape[1] != T`인 다중 프레임 비디오(`T > 1`) 입력과 forward 훅이 등록된 어텐션/MLP는 원본 경로를 유지합니다.
+   - **Krea 2 / MOSS**: `optimized_attention_override` 존재 시 텍스트 캐시를 우회하고(Krea 2는 네이티브 GQA도 `repeat_interleave`로 폴백), Krea 2 `attn1_output_patch` 반환 텐서는 in-place 변조 대신 out-of-place 곱셈을 사용합니다. 또한 Krea 2 PE 캐시 적중 시 `img_ids` / `txtpos` 생성을 생략합니다.
+   - **SDXL**: `cudnn.benchmark`와 `allow_fp16_accumulation`을 모두 `try/finally`로 `UNetModel.forward` 스코프에 한정해 다른 모델/VAE에 누수되지 않게 하고, 비-SDPA 경로에서 `AttentionTensorContainer` 생성 직후 지역 `q, k, v` 참조를 즉시 해제합니다.
+   - **`storage_patch` / `nodes` / `triton_kernels`**: 마운트 최장 prefix 매칭을 `/dev/` 필터링보다 먼저 수행해 NVMe 하위 NFS/FUSE 오판을 차단했고, `RTX3050RegionalCompile`은 공유 블록 변조 대신 `m.add_object_patch()` + `(mode, dynamic)` 키 캐싱으로 분기를 격리했으며, Triton 커널은 ROCm 비활성 및 런타임 JIT 실패 시 PyTorch 폴백을 제공합니다.

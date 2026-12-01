@@ -1,20 +1,17 @@
 """Runtime optimization patch for MOSS-Image DiT (comfy.ldm.moss_image.model).
 
 Optimizations applied transparently without modifying ComfyUI source files:
-  1. Bit-exact LRU cache for `TextEmbedder.forward`:
+  1. Bit-exact reverse-LRU cache for `TextEmbedder.forward`:
      - `TextEmbedder` holds ~475 MB of BF16 weights (`proj` + 2 `TextBlock`s) and depends
        only on `(context, pe_txt, text_mask)`, never on `x` or `timestep`.
-     - Without caching, all 475 MB stream over PCIe Gen4 x4 and evict ~4 DiT blocks from
-       4GB VRAM on every single diffusion pass (~90 ms/pass wasted).
-     - Exact GPU tensor equality (`torch.equal`) + weight/LoRA version signature guarantees
-       bit-exact (`max_diff = 0.0`, `cosine = 1.0`) output with zero stale-cache risk.
-  2. Bit-exact LRU cache for `MOSSImage.rope` frequency tables (~3.2 ms/pass saved).
+     - Exact GPU tensor equality (`torch.equal`) + `ModelPatcher.patches_uuid` + opaque-hook
+       bypass + `optimized_attention_override` bypass + offload cleanup.
+  2. Bit-exact LRU cache for `MOSSImage.rope` frequency tables (16 MiB budget, cleared on offload).
   3. Single-pass Triton fused `situ` kernel for `TextBlock` and non-quantized BF16/FP16
      MOSS-Image checkpoints (replaces 9 PyTorch elementwise kernels with 1 pass).
-  4. Selective GEMM epilogue residual fusion on `Block.proj["o"]` (`K=3072`, +0.50 ms/blk,
-     +21 ms/pass across 42 blocks). `proj["ffn_down"]` (`K=8192`) intentionally keeps
-     ComfyUI's fast in-place `addcmul_` to avoid INT8 ConvRot split-K epilogue regression,
-     and `rms_rope_split_half` intentionally stays out-of-place (faster than strided in-place).
+  4. Selective GEMM epilogue residual fusion on `Block.proj["o"]` (`K=3072`). `proj["ffn_down"]`
+     (`K=8192`) intentionally keeps ComfyUI's fast in-place `addcmul_` to avoid INT8 ConvRot
+     split-K epilogue regression, and `rms_rope_split_half` intentionally stays out-of-place.
 """
 
 from collections import OrderedDict
@@ -22,31 +19,17 @@ import logging
 import torch
 
 from . import config
+from .cache_utils import build_weight_signature
 from .triton_kernels import fused_situ, fused_situ_packed
 
 logger = logging.getLogger("rtx3050_comfy_opt")
 _INSTALLED = False
 
 _MAX_TE_ENTRIES = 4
-_MAX_TE_INPUT_BYTES = 4 * 1024 * 1024  # 4 MiB input guard (~512 tokens)
+_MAX_TE_INPUT_BYTES = 4 * 1024 * 1024   # 4 MiB input guard (~512 tokens)
 _MAX_TE_CACHE_BYTES = 16 * 1024 * 1024  # 16 MiB total VRAM budget for TE cache
 _MAX_ROPE_ENTRIES = 4
-
-
-def _te_weight_signature(te_module) -> tuple:
-    """Detects any in-place weight mutation or dynamic LoRA patch on TextEmbedder."""
-    sig = []
-    for p in te_module.parameters():
-        ver = 0 if p.is_inference() else p._version
-        sig.append((id(p), ver))
-    for m in te_module.modules():
-        wf = getattr(m, "weight_function", None)
-        bf = getattr(m, "bias_function", None)
-        if wf:
-            sig.append(("wf", id(m), tuple(id(f) for f in wf)))
-        if bf:
-            sig.append(("bf", id(m), tuple(id(f) for f in bf)))
-    return tuple(sig)
+_MAX_ROPE_CACHE_BYTES = 16 * 1024 * 1024
 
 
 def install() -> bool:
@@ -67,6 +50,7 @@ def install() -> bool:
     orig_rope = mm_moss.MOSSImage.rope
     orig_te_forward = mm_moss.TextEmbedder.forward
     orig_block_forward = mm_moss.Block.forward
+    orig_moss_forward = mm_moss.MOSSImage._forward
 
     def fast_situ(hidden, gate):
         if comfy.model_management.in_training or not config.MOSS_USE_TRITON:
@@ -129,15 +113,19 @@ def install() -> bool:
             cache = OrderedDict()
             self._rtx3050_rope_cache = cache
 
-        cached = cache.get(key)
-        if cached is not None:
+        hit = cache.get(key)
+        if hit is not None:
             cache.move_to_end(key)
-            return cached
+            return hit[0]
 
         res = orig_rope(self, h, w, text_len, device, transformer_options, ref_shapes, f_offset)
-        cache[key] = res
-        while len(cache) > _MAX_ROPE_ENTRIES:
-            cache.popitem(last=False)
+        r_bytes = res.numel() * res.element_size()
+        if r_bytes <= _MAX_ROPE_CACHE_BYTES:
+            cache[key] = (res, r_bytes)
+            total_bytes = sum(v[1] for v in cache.values())
+            while len(cache) > _MAX_ROPE_ENTRIES or total_bytes > _MAX_ROPE_CACHE_BYTES:
+                _, evicted = cache.popitem(last=False)
+                total_bytes -= evicted[1]
         return res
 
     def fast_te_forward(self, x, pe, transformer_options={}, mask=None):
@@ -147,6 +135,7 @@ def install() -> bool:
             or not x.is_cuda
             or transformer_options.get("patches")
             or transformer_options.get("patches_replace")
+            or "optimized_attention_override" in transformer_options
         ):
             return orig_te_forward(self, x, pe, transformer_options, mask)
 
@@ -154,7 +143,11 @@ def install() -> bool:
         if x_bytes > _MAX_TE_INPUT_BYTES:
             return orig_te_forward(self, x, pe, transformer_options, mask)
 
-        wsig = _te_weight_signature(self)
+        patch_uuid = transformer_options.get("_rtx3050_patch_uuid")
+        wsig = build_weight_signature(list(self.modules()), patch_uuid)
+        if wsig is None:
+            return orig_te_forward(self, x, pe, transformer_options, mask)
+
         cache = getattr(self, "_rtx3050_te_cache", None)
         cached_wsig = getattr(self, "_rtx3050_te_wsig", None)
         if cache is None or cached_wsig != wsig:
@@ -162,8 +155,8 @@ def install() -> bool:
             self._rtx3050_te_cache = cache
             self._rtx3050_te_wsig = wsig
 
-        # Exact match lookup across small LRU (handles pos + neg CFG alternation cleanly)
-        for idx, (c_x, c_pe, c_mask, c_out, c_bytes) in list(cache.items()):
+        # Reverse-LRU exact match lookup (most-recent entry checked first)
+        for idx, (c_x, c_pe, c_mask, c_out, c_bytes) in reversed(list(cache.items())):
             if (
                 c_x.shape == x.shape
                 and c_x.dtype == x.dtype
@@ -207,6 +200,11 @@ def install() -> bool:
 
         return out
 
+    def fast_moss_forward(self, x, timestep, context, transformer_options={}, **kwargs):
+        to = transformer_options.copy()
+        to["_rtx3050_patch_uuid"] = getattr(self, "_rtx3050_patch_uuid", None)
+        return orig_moss_forward(self, x, timestep, context, transformer_options=to, **kwargs)
+
     if config.MOSS_USE_TRITON:
         mm_moss.situ = fast_situ
         if "situ" in comfy.ops.INPUT_ACT_EAGER:
@@ -214,6 +212,7 @@ def install() -> bool:
 
     mm_moss.Block.forward = fast_block_forward
     mm_moss.MOSSImage.rope = fast_rope
+    mm_moss.MOSSImage._forward = fast_moss_forward
     mm_moss.TextEmbedder.forward = fast_te_forward
 
     _INSTALLED = True

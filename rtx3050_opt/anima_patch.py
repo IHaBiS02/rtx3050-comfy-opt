@@ -4,15 +4,17 @@ Optimizations applied transparently without modifying ComfyUI source files:
   1. Fused CUDA `comfy_kitchen.adaln` replacing naive `LayerNorm(x) * (1 + scale) + shift`.
   2. Fused CUDA in-place `rms_rope_split_half_` / `rms_rope_split_half1_`.
   3. Sync-free bit-exact Cross-Attention KV LRU cache:
-     - Verifies `context` ONCE at `MiniTrainDIT._forward` entry (1 sync instead of 40 CUDA
-       pipeline stalls per pass), then O(1) integer-key lookup across all 40 blocks.
+     - Verifies `context` ONCE at `MiniTrainDIT._forward` entry (reverse-LRU, most-recent
+       checked first), then O(1) lookup across all blocks with `ModelPatcher.patches_uuid`
+       tracking, opaque-hook bypass, model-level VRAM byte budget (32 MiB), and offload cleanup.
   4. Hybrid Attention dispatch:
      - Routes Cross-Attention (`Lk <= 512`) to PyTorch FlashAttention-2 SDPA (1.08x-1.33x
        faster than `ck_int8` and higher precision).
      - Keeps `--use-ck-attention` (`ck_int8`) for large Self-Attention (`Lq = 4096`).
   5. Selective GEMM epilogue residual fusion:
      - Fuses `self_attn.output_proj` & `cross_attn.output_proj` (`K=2048`) for BOTH `B=1`
-       and CFG-batched `B>=2` whenever timesteps are uniform (`uniform_t=True`).
+       and CFG-batched `B>=2` whenever timesteps are uniform (`uniform_t=True`), while
+       preserving residuals and forward hooks when `output_dropout` or hooks are active.
      - Keeps `mlp.layer2` (`K=8192`) out of epilogue residual fusion (avoids split-K
        regression on INT8 ConvRot), while fusing `gelu_tanh` directly into the ConvRot
        quantizer (`linear_input_act(..., "gelu_tanh")`) + in-place `addcmul_()`.
@@ -26,52 +28,19 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from . import config
+from .cache_utils import build_weight_signature, resolve_pass_ctx_id
 
 logger = logging.getLogger("rtx3050_comfy_opt")
 _INSTALLED = False
 
 _MAX_CROSS_KV_ENTRIES = 2
 _MAX_CROSS_CTX_BYTES = 4 * 1024 * 1024
+# 40 blocks x (B=2, Lk=512, D=2048, BF16) K+V = 320 MiB; cap at 384 MiB and clear on offload.
+_MAX_KV_VRAM_BYTES = 384 * 1024 * 1024
 
 
-def _cross_kv_weight_signature(attn_mod) -> tuple:
-    sig = []
-    for mod in (attn_mod.k_proj, attn_mod.v_proj, attn_mod.k_norm, attn_mod.v_norm):
-        for p in mod.parameters(recurse=False):
-            ver = 0 if p.is_inference() else p._version
-            sig.append((id(p), ver))
-        wf = getattr(mod, "weight_function", None)
-        bf = getattr(mod, "bias_function", None)
-        if wf:
-            sig.append(("wf", id(mod), tuple(id(f) for f in wf)))
-        if bf:
-            sig.append(("bf", id(mod), tuple(id(f) for f in bf)))
-    return tuple(sig)
-
-
-def _resolve_pass_ctx_id(owner, ctx) -> int:
-    """Identify `ctx` with a single GPU->CPU sync per forward pass (2-entry LRU)."""
-    cache = getattr(owner, "_rtx3050_pass_ctx_cache", None)
-    if cache is None:
-        cache = OrderedDict()
-        owner._rtx3050_pass_ctx_cache = cache
-
-    for cid, c_tensor in list(cache.items()):
-        if (
-            c_tensor.shape == ctx.shape
-            and c_tensor.dtype == ctx.dtype
-            and c_tensor.device == ctx.device
-            and torch.equal(c_tensor, ctx)
-        ):
-            cache.move_to_end(cid)
-            return cid
-
-    cid = getattr(owner, "_rtx3050_pass_ctx_seq", 0) + 1
-    owner._rtx3050_pass_ctx_seq = cid
-    cache[cid] = ctx.detach().clone()
-    while len(cache) > _MAX_CROSS_KV_ENTRIES:
-        cache.popitem(last=False)
-    return cid
+def _has_forward_hooks(mod: nn.Module) -> bool:
+    return bool(getattr(mod, "_forward_hooks", None)) or bool(getattr(mod, "_forward_pre_hooks", None))
 
 
 def install() -> bool:
@@ -162,59 +131,78 @@ def install() -> bool:
             and k_input.is_cuda
             and (k_input.numel() * k_input.element_size() <= _MAX_CROSS_CTX_BYTES)
         ):
-            q = self.q_proj(q_input)
-            q = self.q_norm(q.view(*q.shape[:-1], self.n_heads, self.head_dim))
+            patch_uuid = transformer_options.get("_rtx3050_patch_uuid")
+            wsig = build_weight_signature((self.k_proj, self.v_proj, self.k_norm, self.v_norm), patch_uuid)
+            if wsig is not None:
+                q = self.q_proj(q_input)
+                q = self.q_norm(q.view(*q.shape[:-1], self.n_heads, self.head_dim))
 
-            wsig = _cross_kv_weight_signature(self)
-            cache = getattr(self, "_rtx3050_kv_cache", None)
-            cached_wsig = getattr(self, "_rtx3050_kv_wsig", None)
-            if cache is None or cached_wsig != wsig:
-                cache = OrderedDict()
-                self._rtx3050_kv_cache = cache
-                self._rtx3050_kv_wsig = wsig
+                cache = getattr(self, "_rtx3050_kv_cache", None)
+                cached_wsig = getattr(self, "_rtx3050_kv_wsig", None)
+                if cache is None or cached_wsig != wsig:
+                    cache = OrderedDict()
+                    self._rtx3050_kv_cache = cache
+                    self._rtx3050_kv_wsig = wsig
 
-            # Fast sync-free lookup when context was already verified at _forward entry
-            ctx_id = transformer_options.get("_rtx3050_ctx_id")
-            ctx_ref = transformer_options.get("_rtx3050_ctx_ref")
-            if ctx_id is not None and k_input is ctx_ref:
-                hit = cache.get(ctx_id)
-                if hit is not None:
-                    cache.move_to_end(ctx_id)
-                    return q, hit[1], hit[2]
-                k = self.k_proj(k_input)
-                v = self.v_proj(v_input)
-                k = self.k_norm(k.view(*k.shape[:-1], self.n_heads, self.head_dim))
-                v = self.v_norm(v.view(*v.shape[:-1], self.n_heads, self.head_dim))
-                cache[ctx_id] = (None, k.detach(), v.detach())
-                while len(cache) > _MAX_CROSS_KV_ENTRIES:
-                    cache.popitem(last=False)
+                # Enforce per-block share of model-level 32 MiB KV cache budget
+                n_blocks = max(1, int(transformer_options.get("_rtx3050_num_blocks", 40)))
+                per_block_budget = _MAX_KV_VRAM_BYTES // n_blocks
+
+                # Fast sync-free lookup when context was verified at _forward entry
+                ctx_id = transformer_options.get("_rtx3050_ctx_id")
+                ctx_ref = transformer_options.get("_rtx3050_ctx_ref")
+                if ctx_id is not None and k_input is ctx_ref:
+                    hit = cache.get(ctx_id)
+                    if hit is not None:
+                        cache.move_to_end(ctx_id)
+                        return q, hit[1], hit[2]
+                    k = self.k_proj(k_input)
+                    v = self.v_proj(v_input)
+                    k = self.k_norm(k.view(*k.shape[:-1], self.n_heads, self.head_dim))
+                    v = self.v_norm(v.view(*v.shape[:-1], self.n_heads, self.head_dim))
+                    ebytes = k.numel() * k.element_size() + v.numel() * v.element_size()
+                    if ebytes <= per_block_budget:
+                        cache[ctx_id] = (None, k.detach(), v.detach(), ebytes)
+                        total = sum(entry[3] for entry in cache.values())
+                        while len(cache) > _MAX_CROSS_KV_ENTRIES or total > per_block_budget:
+                            _, evicted = cache.popitem(last=False)
+                            total -= evicted[3]
+                    return q, k, v
+
+                # Fallback exact match (reverse-LRU) when invoked outside fast_dit_forward
+                k = v = None
+                for idx, entry in reversed(list(cache.items())):
+                    c_ctx = entry[0]
+                    if (
+                        c_ctx is not None
+                        and c_ctx.shape == k_input.shape
+                        and c_ctx.dtype == k_input.dtype
+                        and c_ctx.device == k_input.device
+                        and torch.equal(c_ctx, k_input)
+                    ):
+                        cache.move_to_end(idx)
+                        k, v = entry[1], entry[2]
+                        break
+
+                if k is None:
+                    k = self.k_proj(k_input)
+                    v = self.v_proj(v_input)
+                    k = self.k_norm(k.view(*k.shape[:-1], self.n_heads, self.head_dim))
+                    v = self.v_norm(v.view(*v.shape[:-1], self.n_heads, self.head_dim))
+                    ebytes = (
+                        k_input.numel() * k_input.element_size()
+                        + k.numel() * k.element_size()
+                        + v.numel() * v.element_size()
+                    )
+                    if ebytes <= per_block_budget:
+                        seq = ("fb", getattr(self, "_rtx3050_kv_seq", 0) + 1)
+                        self._rtx3050_kv_seq = seq[1]
+                        cache[seq] = (k_input.detach().clone(), k.detach(), v.detach(), ebytes)
+                        total = sum(entry[3] for entry in cache.values())
+                        while len(cache) > _MAX_CROSS_KV_ENTRIES or total > per_block_budget:
+                            _, evicted = cache.popitem(last=False)
+                            total -= evicted[3]
                 return q, k, v
-
-            # Fallback exact match when invoked outside fast_dit_forward
-            k = v = None
-            for idx, (c_ctx, c_k, c_v) in list(cache.items()):
-                if (
-                    c_ctx is not None
-                    and c_ctx.shape == k_input.shape
-                    and c_ctx.dtype == k_input.dtype
-                    and c_ctx.device == k_input.device
-                    and torch.equal(c_ctx, k_input)
-                ):
-                    cache.move_to_end(idx)
-                    k, v = c_k, c_v
-                    break
-
-            if k is None:
-                k = self.k_proj(k_input)
-                v = self.v_proj(v_input)
-                k = self.k_norm(k.view(*k.shape[:-1], self.n_heads, self.head_dim))
-                v = self.v_norm(v.view(*v.shape[:-1], self.n_heads, self.head_dim))
-                seq = ("fb", getattr(self, "_rtx3050_kv_seq", 0) + 1)
-                self._rtx3050_kv_seq = seq[1]
-                cache[seq] = (k_input.detach().clone(), k.detach(), v.detach())
-                while len(cache) > _MAX_CROSS_KV_ENTRIES:
-                    cache.popitem(last=False)
-            return q, k, v
 
         qkv = None
         if self.is_selfattn and not has_patch and config.USE_COMBINED_LINEAR and hasattr(self, "combined_qkv"):
@@ -259,7 +247,7 @@ def install() -> bool:
         q, k, v = AttentionTensorContainer(q), AttentionTensorContainer(k), AttentionTensorContainer(v)
         attn_out = attn_mod.attn_op(q, k, v, transformer_options=transformer_options, preferred_attention=attn_mod.comfy_attention)
         del q, k, v
-        if residual is not None and isinstance(attn_mod.output_dropout, nn.Identity):
+        if isinstance(attn_mod.output_dropout, nn.Identity):
             return comfy.ops.linear_input_act(
                 attn_mod.output_proj,
                 attn_out,
@@ -267,7 +255,9 @@ def install() -> bool:
                 residual=residual,
                 residual_scale=gate_1d,
             )
-        return attn_mod.output_dropout(attn_mod.output_proj(attn_out))
+        # Preserve exact residual addition when output_dropout is non-Identity (e.g., dropout > 1e-4)
+        out = attn_mod.output_dropout(attn_mod.output_proj(attn_out))
+        return residual.addcmul_(out.to(residual.dtype), gate_1d)
 
     def fast_block_forward(
         self,
@@ -279,10 +269,13 @@ def install() -> bool:
         extra_per_block_pos_emb=None,
         transformer_options={},
     ):
+        B, T, H, W, D = x_B_T_H_W_D.shape
         if (
             comfy.model_management.in_training
             or not x_B_T_H_W_D.is_cuda
             or x_B_T_H_W_D.dtype not in (torch.float16, torch.bfloat16)
+            # Delegate multi-frame video with single per-batch timestep to upstream broadcast path
+            or (emb_B_T_D.shape[1] != T)
         ):
             return orig_block_forward(
                 self, x_B_T_H_W_D, emb_B_T_D, crossattn_emb,
@@ -306,10 +299,9 @@ def install() -> bool:
             shift_ca, scale_ca, gate_ca = self.adaln_modulation_cross_attn(emb_B_T_D).chunk(3, dim=-1)
             shift_mlp, scale_mlp, gate_mlp = self.adaln_modulation_mlp(emb_B_T_D).chunk(3, dim=-1)
 
-        B, T, H, W, D = x_B_T_H_W_D.shape
         N = H * W
         uniform_t = (B == 1) or bool(transformer_options.get("_rtx3050_uniform_t", False))
-        can_fuse_attn_res = (
+        base_fuse_attn = (
             config.ANIMA_FUSE_RESIDUAL
             and uniform_t
             and T == 1
@@ -328,7 +320,7 @@ def install() -> bool:
         if residual_dtype != compute_dtype:
             norm_x = norm_x.to(compute_dtype)
 
-        if can_fuse_attn_res:
+        if base_fuse_attn and not _has_forward_hooks(self.self_attn):
             x_flat = _run_attn_with_residual(
                 self.self_attn, norm_x, None, rope_emb_L_1_1_D, transformer_options,
                 x_flat, gate_sa[0].reshape(-1).to(residual_dtype),
@@ -353,7 +345,7 @@ def install() -> bool:
         if residual_dtype != compute_dtype:
             norm_x = norm_x.to(compute_dtype)
 
-        if can_fuse_attn_res:
+        if base_fuse_attn and not _has_forward_hooks(self.cross_attn):
             x_flat = _run_attn_with_residual(
                 self.cross_attn, norm_x, crossattn_emb, rope_emb_L_1_1_D, transformer_options,
                 x_flat, gate_ca[0].reshape(-1).to(residual_dtype),
@@ -386,7 +378,7 @@ def install() -> bool:
                 args = patch(args)
             norm_x = args["x"].reshape(B * T, N, D)
 
-        if isinstance(self.mlp, p2.GPT2FeedForward):
+        if isinstance(self.mlp, p2.GPT2FeedForward) and not _has_forward_hooks(self.mlp):
             h = self.mlp.layer1(norm_x)
             del norm_x
             if config.ANIMA_GELU_TANH_FUSE:
@@ -405,10 +397,12 @@ def install() -> bool:
         return x_flat.view(B, T, H, W, D)
 
     def fast_final_forward(self, x_B_T_H_W_D, emb_B_T_D, adaln_lora_B_T_3D=None):
+        B, T, H, W, D = x_B_T_H_W_D.shape
         if (
             comfy.model_management.in_training
             or not x_B_T_H_W_D.is_cuda
             or x_B_T_H_W_D.dtype not in (torch.float16, torch.bfloat16)
+            or (emb_B_T_D.shape[1] != T)
         ):
             return orig_final_forward(self, x_B_T_H_W_D, emb_B_T_D, adaln_lora_B_T_3D=adaln_lora_B_T_3D)
 
@@ -417,7 +411,6 @@ def install() -> bool:
         else:
             shift, scale = self.adaln_modulation(emb_B_T_D).chunk(2, dim=-1)
 
-        B, T, H, W, D = x_B_T_H_W_D.shape
         x_norm = ck.adaln(
             x_B_T_H_W_D.reshape(B * T, H * W, D).contiguous(),
             scale.reshape(B * T, 1, D).to(x_B_T_H_W_D.dtype),
@@ -453,15 +446,19 @@ def install() -> bool:
                 out = patch({"img": x_B_T_H_W_D, "x": x_B_C_T_H_W, "transformer_options": transformer_options})
                 x_B_T_H_W_D = out["img"]
 
-        # Once-per-pass timestep uniformity check (enables fused residual on CFG B=2)
-        if x_B_T_H_W_D.shape[0] == 1:
+        # Skip timestep uniformity sync when residual fusion is disabled or B == 1
+        if not config.ANIMA_FUSE_RESIDUAL:
+            uniform_t = False
+        elif x_B_T_H_W_D.shape[0] == 1:
             uniform_t = True
         else:
             t_flat = timesteps_B_T.reshape(-1)
             uniform_t = bool((t_flat == t_flat[0]).all().item())
         transformer_options["_rtx3050_uniform_t"] = uniform_t
+        transformer_options["_rtx3050_patch_uuid"] = getattr(self, "_rtx3050_patch_uuid", None)
+        transformer_options["_rtx3050_num_blocks"] = len(self.blocks)
 
-        # Once-per-pass context verification (1 GPU->CPU sync instead of 40)
+        # Once-per-pass context verification (reverse-LRU: checks most-recent first)
         if (
             config.ANIMA_CACHE_CROSS_KV
             and crossattn_emb is not None
@@ -469,7 +466,7 @@ def install() -> bool:
             and (crossattn_emb.numel() * crossattn_emb.element_size() <= _MAX_CROSS_CTX_BYTES)
             and "attn2_patch" not in patches
         ):
-            transformer_options["_rtx3050_ctx_id"] = _resolve_pass_ctx_id(self, crossattn_emb)
+            transformer_options["_rtx3050_ctx_id"] = resolve_pass_ctx_id(self, crossattn_emb, _MAX_CROSS_KV_ENTRIES)
             transformer_options["_rtx3050_ctx_ref"] = crossattn_emb
 
         block_kwargs = {

@@ -18,6 +18,12 @@ def _install_all():
         logger.info("[rtx3050_comfy_opt] Disabled via RTX3050_OPT_ENABLE=0.")
         return
 
+    try:
+        from .rtx3050_opt import cache_utils
+        cache_utils.install_patcher_hooks()
+    except Exception as e:
+        logger.warning("[rtx3050_comfy_opt] cache_utils hooks failed: %s", e)
+
     if config.PATCH_STORAGE:
         try:
             from .rtx3050_opt import storage_patch

@@ -19,10 +19,20 @@ try:
     import triton
     import triton.language as tl
 
-    TRITON_AVAILABLE = True
+    # libdevice kernels require NVIDIA CUDA (not ROCm HIP, where torch.version.hip is set)
+    TRITON_AVAILABLE = (getattr(torch.version, "hip", None) is None)
 except Exception as e:  # pragma: no cover
     TRITON_AVAILABLE = False
     logger.warning("[rtx3050_comfy_opt] Triton unavailable (%s); falling back to PyTorch in-place ops.", e)
+
+
+def _disable_triton_on_error(kernel_name: str, exc: Exception) -> None:
+    global TRITON_AVAILABLE
+    TRITON_AVAILABLE = False
+    logger.warning(
+        "[rtx3050_comfy_opt] Triton JIT failed in %s (%s); disabling Triton kernels and falling back to PyTorch.",
+        kernel_name, exc,
+    )
 
 
 if TRITON_AVAILABLE:
@@ -147,11 +157,14 @@ def fused_silu_mul_inplace(gate: torch.Tensor, up: torch.Tensor, use_triton: boo
         and gate.dtype == up.dtype
         and gate.shape == up.shape
     ):
-        n = gate.numel()
-        BLOCK_SIZE = 1024
-        grid = (triton.cdiv(n, BLOCK_SIZE),)
-        _silu_mul_inplace_kernel[grid](gate, up, n, BLOCK_SIZE=BLOCK_SIZE)
-        return gate
+        try:
+            n = gate.numel()
+            BLOCK_SIZE = 1024
+            grid = (triton.cdiv(n, BLOCK_SIZE),)
+            _silu_mul_inplace_kernel[grid](gate, up, n, BLOCK_SIZE=BLOCK_SIZE)
+            return gate
+        except Exception as e:
+            _disable_triton_on_error("fused_silu_mul_inplace", e)
     torch.nn.functional.silu(gate, inplace=True)
     gate.mul_(up)
     return gate
@@ -172,27 +185,30 @@ def fused_sigmoid_mul_inplace(out: torch.Tensor, gate: torch.Tensor, use_triton:
         and out.dtype == gate.dtype
         and out.shape == gate.shape
     ):
-        if gate.is_contiguous():
-            n = out.numel()
-            BLOCK_SIZE = 1024
-            grid = (triton.cdiv(n, BLOCK_SIZE),)
-            _sigmoid_mul_inplace_kernel[grid](out, gate, n, BLOCK_SIZE=BLOCK_SIZE)
-            return out
-        # Handle 2D/3D strided gate slice along last dim (stride(-1) == 1) without copying
-        if (
-            gate.stride(-1) == 1
-            and (
-                gate.ndim == 2
-                or (gate.ndim == 3 and (gate.shape[0] == 1 or gate.stride(0) == gate.shape[1] * gate.stride(1)))
-            )
-        ):
-            N = out.shape[-1]
-            M = out.numel() // N
-            gate_stride_m = gate.stride(-2)
-            BLOCK_N = 1024
-            grid = (M, triton.cdiv(N, BLOCK_N))
-            _sigmoid_mul_inplace_2d_kernel[grid](out, gate, M, N, N, gate_stride_m, BLOCK_N=BLOCK_N)
-            return out
+        try:
+            if gate.is_contiguous():
+                n = out.numel()
+                BLOCK_SIZE = 1024
+                grid = (triton.cdiv(n, BLOCK_SIZE),)
+                _sigmoid_mul_inplace_kernel[grid](out, gate, n, BLOCK_SIZE=BLOCK_SIZE)
+                return out
+            # Handle 2D/3D strided gate slice along last dim (stride(-1) == 1) without copying
+            if (
+                gate.stride(-1) == 1
+                and (
+                    gate.ndim == 2
+                    or (gate.ndim == 3 and (gate.shape[0] == 1 or gate.stride(0) == gate.shape[1] * gate.stride(1)))
+                )
+            ):
+                N = out.shape[-1]
+                M = out.numel() // N
+                gate_stride_m = gate.stride(-2)
+                BLOCK_N = 1024
+                grid = (M, triton.cdiv(N, BLOCK_N))
+                _sigmoid_mul_inplace_2d_kernel[grid](out, gate, M, N, N, gate_stride_m, BLOCK_N=BLOCK_N)
+                return out
+        except Exception as e:
+            _disable_triton_on_error("fused_sigmoid_mul_inplace", e)
     out.mul_(torch.sigmoid(gate))
     return out
 
@@ -211,12 +227,15 @@ def fused_situ(hidden: torch.Tensor, gate: torch.Tensor, use_triton: bool = True
         and hidden.dtype == gate.dtype
         and hidden.shape == gate.shape
     ):
-        out = torch.empty_like(hidden)
-        n = hidden.numel()
-        BLOCK_SIZE = 1024
-        grid = (triton.cdiv(n, BLOCK_SIZE),)
-        _situ_two_kernel[grid](hidden, gate, out, n, BLOCK_SIZE=BLOCK_SIZE)
-        return out
+        try:
+            out = torch.empty_like(hidden)
+            n = hidden.numel()
+            BLOCK_SIZE = 1024
+            grid = (triton.cdiv(n, BLOCK_SIZE),)
+            _situ_two_kernel[grid](hidden, gate, out, n, BLOCK_SIZE=BLOCK_SIZE)
+            return out
+        except Exception as e:
+            _disable_triton_on_error("fused_situ", e)
     return (4.0 * torch.tanh(gate / 4.0) * torch.sigmoid(gate)) * (25.0 * torch.tanh(hidden / 25.0))
 
 
@@ -230,13 +249,16 @@ def fused_situ_packed(x: torch.Tensor, use_triton: bool = True) -> torch.Tensor:
         and x.ndim >= 2
         and (x.shape[-1] % 2 == 0)
     ):
-        F = x.shape[-1] // 2
-        M = x.numel() // x.shape[-1]
-        out = torch.empty((*x.shape[:-1], F), device=x.device, dtype=x.dtype)
-        BLOCK_F = 1024
-        grid = (M, triton.cdiv(F, BLOCK_F))
-        _situ_packed_kernel[grid](x, out, M, F, BLOCK_F=BLOCK_F)
-        return out
+        try:
+            F = x.shape[-1] // 2
+            M = x.numel() // x.shape[-1]
+            out = torch.empty((*x.shape[:-1], F), device=x.device, dtype=x.dtype)
+            BLOCK_F = 1024
+            grid = (M, triton.cdiv(F, BLOCK_F))
+            _situ_packed_kernel[grid](x, out, M, F, BLOCK_F=BLOCK_F)
+            return out
+        except Exception as e:
+            _disable_triton_on_error("fused_situ_packed", e)
     hidden, gate = x.chunk(2, dim=-1)
     return (4.0 * torch.tanh(gate / 4.0) * torch.sigmoid(gate)) * (25.0 * torch.tanh(hidden / 25.0))
 
@@ -251,12 +273,15 @@ def fused_geglu_packed(x: torch.Tensor, use_triton: bool = True) -> torch.Tensor
         and x.ndim >= 2
         and (x.shape[-1] % 2 == 0)
     ):
-        F = x.shape[-1] // 2
-        M = x.numel() // x.shape[-1]
-        out = torch.empty((*x.shape[:-1], F), device=x.device, dtype=x.dtype)
-        BLOCK_F = 1024
-        grid = (M, triton.cdiv(F, BLOCK_F))
-        _geglu_packed_kernel[grid](x, out, M, F, BLOCK_F=BLOCK_F)
-        return out
+        try:
+            F = x.shape[-1] // 2
+            M = x.numel() // x.shape[-1]
+            out = torch.empty((*x.shape[:-1], F), device=x.device, dtype=x.dtype)
+            BLOCK_F = 1024
+            grid = (M, triton.cdiv(F, BLOCK_F))
+            _geglu_packed_kernel[grid](x, out, M, F, BLOCK_F=BLOCK_F)
+            return out
+        except Exception as e:
+            _disable_triton_on_error("fused_geglu_packed", e)
     a, b = x.chunk(2, dim=-1)
     return a * torch.nn.functional.gelu(b)

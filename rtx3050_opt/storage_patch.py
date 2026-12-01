@@ -19,6 +19,11 @@ _INSTALLED = False
 
 
 def _resolve_mount_source(real_path: str) -> str | None:
+    """Find the longest-matching mount point first, then check if its source is `/dev/...`.
+
+    Checking ALL mounts before filtering `/dev/` prevents a nested NFS/FUSE/tmpfs mount
+    underneath an NVMe root filesystem from being misclassified as the parent NVMe device.
+    """
     best_mount = ""
     best_source = None
     try:
@@ -33,15 +38,16 @@ def _resolve_mount_source(real_path: str) -> str | None:
                     continue
                 mount_point = left[4].replace("\\040", " ")
                 source = right[1]
-                if not source.startswith("/dev/"):
-                    continue
-                if real_path == mount_point or real_path.startswith(mount_point.rstrip("/") + "/"):
+                prefix = "/" if mount_point == "/" else mount_point.rstrip("/") + "/"
+                if real_path == mount_point or real_path.startswith(prefix):
                     if len(mount_point) > len(best_mount):
                         best_mount = mount_point
                         best_source = source
     except OSError:
         return None
-    return best_source
+    if best_source and best_source.startswith("/dev/"):
+        return best_source
+    return None
 
 
 @functools.lru_cache(maxsize=64)
@@ -72,7 +78,7 @@ def install() -> bool:
     import comfy.model_management as mm
     from . import config
 
-    # Cap pinned host memory budget (default 6.0 GiB on 30 GiB RAM) so medium models (SDXL 4.9GB,
+    # Cap pinned host memory budget (default 5.2 GiB on 30 GiB RAM) so medium models (SDXL 4.9GB,
     # MOSS DiT 5.1GB) retain full 6.28 GB/s Pinned DMA while preventing giant models (Krea2 28GB)
     # from locking 20+ GiB RAM and starving OS page cache / desktop apps.
     if config.MAX_PINNED_GB >= 0 and mm.MAX_PINNED_MEMORY > 0:

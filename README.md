@@ -28,7 +28,7 @@ ln -s /run/host/home/justpain02/distrobox/comfyui-home/rtx3050-comfy-opt \
 | `RTX3050_OPT_FAST_DISK_MIN_GB` | `7.2` | Runtime | btrfs/컨테이너 NVMe에서 자동 `fast_disk=True`로 스트리밍할 최소 파일 크기(GB) |
 | `RTX3050_OPT_AUTO_CK_ATTN` | `1` | Prestartup | 다른 어텐션 옵션 미지정 시 `--use-ck-attention` 자동 활성 |
 | `RTX3050_OPT_STORAGE` | `1` | Runtime | Pinned RAM 상한 + btrfs/컨테이너 NVMe `fast_disk` 자동 인식 |
-| `RTX3050_OPT_FORCE_FAST_DISK` | `0` | Runtime | 파일 크기와 무관하게 모든 모델에 `fast_disk=True` 강제 |
+| `RTX3050_OPT_FORCE_FAST_DISK` | `0` | Runtime | ComfyUI 원본 `fast_storage()`가 `None`을 반환할 때 파일 크기 제한(`FAST_DISK_MIN_GB`) 없이 btrfs NVMe 판별 허용 |
 | `RTX3050_OPT_ANIMA` | `1` | Runtime | Anima / Anima-2.9B `ck.adaln` + in-place `rms_rope_split_half_` + CFG(`B=2`) Attention residual 퓨전 + 동기화 없는 Cross-Attn KV 캐시 + 하이브리드 어텐션 |
 | `RTX3050_OPT_ANIMA_CACHE_KV` | `1` | Runtime | Anima / Anima-2.9B Cross-Attention `(k, v)` 동기화 없는(패스당 1회 검증) 비트 완전 일치 LRU 캐시 |
 | `RTX3050_OPT_ANIMA_HYBRID_ATTN` | `1` | Runtime | Anima / Anima-2.9B Cross-Attention(`Lk <= 512`)을 FlashAttention-2 SDPA로 분기 (`1.08~1.33×` 가속 + 정밀도 상승) |
@@ -41,7 +41,7 @@ ln -s /run/host/home/justpain02/distrobox/comfyui-home/rtx3050-comfy-opt \
 | `RTX3050_OPT_MOSS_CACHE_ROPE` | `1` | Runtime | MOSS-Image RoPE 주파수 테이블 캐싱 토글 |
 | `RTX3050_OPT_MOSS_FUSE_RESIDUAL` | `1` | Runtime | MOSS-Image 42블록 `proj["o"]` (`K=3072`) GEMM residual 퓨전 (`ffn_down` `K=8192`는 `addcmul_` 유지) |
 | `RTX3050_OPT_SDXL` | `1` | Runtime | SDXL (eps/v-pred/Flow Matching) 스코프 `fp16_acc` + Triton `GEGLU` + 하이브리드 어텐션 + 동기화 없는(70→1회) Cross-Attn KV 캐시 |
-| `RTX3050_OPT_SDXL_CUDNN_BENCH` | `1` | Runtime | SDXL `cudnn.benchmark=True` (첫 1회 ~25초 탐색 후 Warm 이미지마다 -4.4초 / `1.14×` 가속) |
+| `RTX3050_OPT_SDXL_CUDNN_BENCH` | `1` | Runtime | SDXL `UNetModel.forward` 스코프 한정 `cudnn.benchmark=True` (해상도당 첫 1회 ~25초 탐색, 동일 해상도 Warm 6장째부터 손익분기) |
 | `RTX3050_OPT_TRITON` | `1` | Runtime | 커스텀 Triton 커널 (`silu_mul_inplace` / `sigmoid_mul_inplace` / `fused_situ` / `fused_geglu_packed`) 사용 |
 | `RTX3050_OPT_KREA2_GQA` | `1` | Runtime | `repeat_interleave(4)` 제거 및 네이티브 GQA (`enable_gqa=True`) 사용 |
 | `RTX3050_OPT_COMBINED_LINEAR` | `0` | Runtime | `CombinedLinear` + 블록 프리페치 (4GB VRAM에서는 VBAR 축출 스톨로 역효과, 8GB+ GPU용 실험 옵션) |
@@ -57,6 +57,7 @@ rtx3050-comfy-opt/
 ├── LICENSE                     # MIT 라이선스
 ├── rtx3050_opt/                # 내부 최적화 패치 패키지
 │   ├── config.py
+│   ├── cache_utils.py          # ModelPatcher LoRA UUID 연동, 언로드 시 캐시 해제, 역순 LRU
 │   ├── storage_patch.py
 │   ├── triton_kernels.py
 │   ├── anima_patch.py
@@ -64,7 +65,7 @@ rtx3050-comfy-opt/
 │   ├── moss_patch.py
 │   ├── sdxl_patch.py
 │   └── nodes.py
-├── scripts/                    # 벤치마크 및 품질 비교 스크립트
+├── scripts/                    # 벤치마크, 품질 비교, 10종 회귀 테스트(test_regressions.py)
 ├── benchmarks/                 # Baseline 및 전체 A/B 실측 JSON
 └── docs/
     ├── BENCHMARK_AND_OPTIMIZATION_REPORT.md
