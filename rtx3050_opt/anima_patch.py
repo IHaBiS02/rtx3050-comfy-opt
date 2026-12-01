@@ -352,7 +352,8 @@ def install() -> bool:
 
         def _can_fuse_attn(attn_mod) -> bool:
             return (
-                not _has_custom_forward(attn_mod)
+                type(attn_mod) is p2.Attention
+                and not _has_custom_forward(attn_mod)
                 and type(attn_mod).compute_attention is orig_compute_attention
                 and "compute_attention" not in attn_mod.__dict__
             )

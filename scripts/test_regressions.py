@@ -675,6 +675,31 @@ def test_12_krea2_hooks_instance_patch_nonmutation_and_grad():
         del model.txtmlp.__dict__["forward"]
         assert len(txt_inst_calls) == 1 and not torch.equal(out_warm, out_txt_inst), "Krea2 text cache returned stale result after txtmlp.forward patch!"
 
+        # Post-warmup parameterless child module swap (GELU -> SiLU on txtmlp[2]!)
+        orig_act_mod = model.txtmlp[2]
+        model.txtmlp[2] = nn.SiLU()
+        out_txt_swap = model(x_img, ts, ctx)
+        model.txtmlp[2] = orig_act_mod
+        assert not torch.equal(out_warm, out_txt_swap), "Krea2 text cache returned stale result after parameterless child swap!"
+
+        # Custom preferred_attention.function must receive expanded K/V heads (matching Q heads, NOT raw GQA kvheads!)
+        pref_shapes = []
+        class _GqaCheckPref(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.function = self._fn
+            def _fn(self, q, k, v, heads, *a, **kw):
+                qt = q.tensor if hasattr(q, "tensor") else q
+                kt = k.tensor if hasattr(k, "tensor") else k
+                vt = v.tensor if hasattr(v, "tensor") else v
+                pref_shapes.append((qt.shape[1], kt.shape[1], vt.shape[1]))
+                return attn_mod.attention_pytorch(q, k, v, heads, *a, **kw)
+        orig_ca = blk.attn.comfy_attention
+        blk.attn.comfy_attention = _GqaCheckPref()
+        _ = blk(x.clone(), vec, freqs, transformer_options={"_rtx3050_uniform_t": True})
+        blk.attn.comfy_attention = orig_ca
+        assert pref_shapes == [(4, 4, 4)], f"Krea2 preferred_attention.function got unexpanded GQA heads: {pref_shapes}"
+
         # 5. Custom `self.process_img` instance patch honored (not bypassed by _patchify_img_only / PE cache)
         pi_calls = []
         orig_pi = model.process_img
@@ -897,6 +922,30 @@ def test_15_anima_nonmutation_layernorm_hooks_and_preferred_attn():
         del blk.self_attn.__dict__["compute_attention"]
         assert len(ca_calls) == 1 and not torch.equal(base_out, ca_patched_out), "Anima skipped custom compute_attention!"
 
+        # p2.Attention subclass overriding ONLY forward (inherits compute_attention) + duck-typed module without compute_attention!
+        sub_calls = []
+        class _ScaledAttn(p2.Attention):
+            def forward(self, *a, **kw):
+                sub_calls.append(1)
+                return super().forward(*a, **kw) * 0.5
+        orig_sa = blk.self_attn
+        scaled_sa = _ScaledAttn(128, None, 4, 32, operations=comfy.ops.disable_weight_init).to(device=DEVICE, dtype=DTYPE).eval()
+        scaled_sa.load_state_dict(orig_sa.state_dict())
+        blk.self_attn = scaled_sa
+        sub_out = blk(x.clone(), emb, ctx, transformer_options={"_rtx3050_uniform_t": True})
+        ref_sub = ORIG_P2_BLOCK(blk, x.clone(), emb, ctx)
+        assert len(sub_calls) == 2 and (sub_out - ref_sub).abs().max().item() < 0.05 and not torch.equal(base_out, sub_out)
+
+        duck_calls = []
+        class _DuckAttn(nn.Module):
+            def forward(self, xin, context=None, rope_emb=None, transformer_options={}):
+                duck_calls.append(1)
+                return xin * 0.25
+        blk.self_attn = _DuckAttn()
+        duck_out = blk(x.clone(), emb, ctx, transformer_options={"_rtx3050_uniform_t": True})
+        assert len(duck_calls) == 1 and duck_out.shape == x.shape
+        blk.self_attn = orig_sa
+
         # LayerNorm hooks & instance patch
         ln_seen = {"sa": 0, "ca": 0, "mlp": 0, "fin": 0}
         h1 = blk.layer_norm_self_attn.register_forward_hook(lambda m, i, o: ln_seen.__setitem__("sa", ln_seen["sa"] + 1))
@@ -1044,9 +1093,13 @@ with torch.inference_mode():
     ca = torch.randn(2, 8, 128, device="cuda", dtype=torch.bfloat16)
     ta = torch.tensor([0.5, 0.5], device="cuda", dtype=torch.float32)
     _ = anima._forward(xa, ta, ca)
+    if enabled:
+        a_cache = anima.blocks[0].cross_attn._rtx3050_kv_cache
+        assert len(a_cache) == 1, "Anima KV cache did not populate!"
+        a_k_ref = next(iter(a_cache.values()))[1]
     ya = anima._forward(xa, ta, ca).float().cpu()
     if enabled:
-        assert len(anima.blocks[0].cross_attn._rtx3050_kv_cache) == 1, "Anima KV cache did not populate!"
+        assert next(iter(anima.blocks[0].cross_attn._rtx3050_kv_cache.values()))[1] is a_k_ref, "Anima 2nd pass recomputed KV instead of hitting cache!"
     out["anima"] = ya
 
     # 2. Krea2 SingleStreamDiT (B=2)
@@ -1060,9 +1113,14 @@ with torch.inference_mode():
     ck = torch.randn(2, 6, 128, device="cuda", dtype=torch.bfloat16)
     tk = torch.tensor([0.5, 0.5], device="cuda", dtype=torch.float32)
     _ = krea(xk, tk, ck)
-    yk = krea(xk, tk, ck).float().cpu()
     if enabled:
         assert len(krea._rtx3050_txt_cache) == 1 and len(krea._rtx3050_pe_cache) == 1, "Krea2 caches did not populate!"
+        k_txt_ref = next(iter(krea._rtx3050_txt_cache.values()))[1]
+        k_pe_ref = next(iter(krea._rtx3050_pe_cache.values()))[0]
+    yk = krea(xk, tk, ck).float().cpu()
+    if enabled:
+        assert next(iter(krea._rtx3050_txt_cache.values()))[1] is k_txt_ref, "Krea2 2nd pass recomputed text cache!"
+        assert next(iter(krea._rtx3050_pe_cache.values()))[0] is k_pe_ref, "Krea2 2nd pass recomputed PE cache!"
     out["krea2"] = yk
 
     # 3. SDXL UNetModel (B=2)
@@ -1078,10 +1136,14 @@ with torch.inference_mode():
     cs = torch.randn(2, 8, 32, device="cuda", dtype=torch.float16)
     ts = torch.tensor([10, 10], device="cuda")
     _ = sdxl(xs, timesteps=ts, context=cs)
+    if enabled:
+        kv_mods = [m for m in sdxl.modules() if hasattr(m, "_rtx3050_kv_cache") and len(m._rtx3050_kv_cache) == 1]
+        assert len(kv_mods) == sdxl._rtx3050_num_ca and len(kv_mods) > 0, "SDXL KV caches did not populate!"
+        s_k_refs = [next(iter(m._rtx3050_kv_cache.values()))[1] for m in kv_mods]
     ys = sdxl(xs, timesteps=ts, context=cs).float().cpu()
     if enabled:
-        kv_cached = [m for m in sdxl.modules() if hasattr(m, "_rtx3050_kv_cache") and len(m._rtx3050_kv_cache) == 1]
-        assert len(kv_cached) == sdxl._rtx3050_num_ca and len(kv_cached) > 0, "SDXL KV caches did not populate!"
+        for m, ref in zip(kv_mods, s_k_refs):
+            assert next(iter(m._rtx3050_kv_cache.values()))[1] is ref, "SDXL 2nd pass recomputed KV instead of hitting cache!"
     out["sdxl"] = ys
 
     # 4. MOSS-Image (B=1 so Block.proj['o'] residual fusion + TextEmbedder cache + RoPE cache + Triton situ all engage!)
@@ -1095,9 +1157,14 @@ with torch.inference_mode():
     cm = torch.randn(1, 6, 64, device="cuda", dtype=torch.bfloat16)
     tm = torch.tensor([0.5], device="cuda", dtype=torch.float32)
     _ = moss(xm, tm, cm)
-    ym = moss(xm, tm, cm).float().cpu()
     if enabled:
         assert len(moss.text_embedder._rtx3050_te_cache) == 1 and len(moss._rtx3050_rope_cache) == 1, "MOSS caches did not populate!"
+        m_te_ref = next(iter(moss.text_embedder._rtx3050_te_cache.values()))[3]
+        m_rope_ref = next(iter(moss._rtx3050_rope_cache.values()))[0]
+    ym = moss(xm, tm, cm).float().cpu()
+    if enabled:
+        assert next(iter(moss.text_embedder._rtx3050_te_cache.values()))[3] is m_te_ref, "MOSS 2nd pass recomputed TE cache!"
+        assert next(iter(moss._rtx3050_rope_cache.values()))[0] is m_rope_ref, "MOSS 2nd pass recomputed RoPE cache!"
     out["moss"] = ym
 
 torch.save(out, os.environ["PARITY_OUT"])

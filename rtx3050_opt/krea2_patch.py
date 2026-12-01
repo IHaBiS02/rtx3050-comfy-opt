@@ -216,11 +216,12 @@ def install() -> bool:
                 else:
                     q, k = apply_rope(q, k, freqs)
 
-        # Fall back to repeat_interleave if a custom attention override is registered
+        # Fall back to repeat_interleave if a custom attention override or preferred_attention.function is registered
         use_gqa = (
             config.KREA2_NATIVE_GQA
             and (self.kvheads != self.heads)
             and ("optimized_attention_override" not in transformer_options)
+            and getattr(self.comfy_attention, "function", None) is None
         )
         if (self.kvheads != self.heads) and not use_gqa:
             rep = self.heads // self.kvheads

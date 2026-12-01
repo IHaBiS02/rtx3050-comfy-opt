@@ -112,6 +112,7 @@ def build_weight_signature(modules, patch_uuid=None) -> tuple | None:
             or ("forward" in mod.__dict__)
         ):
             return None
+        sig.append((id(mod), type(mod)))
         for p in mod.parameters(recurse=False):
             ver = 0 if p.is_inference() else p._version
             sig.append((id(p), p.data_ptr(), ver))
