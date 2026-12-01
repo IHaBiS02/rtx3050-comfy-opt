@@ -77,6 +77,16 @@ def install() -> bool:
         res = orig_fast_storage(path)
         if res is not None:
             return res
+        # Empirical RTX 3050 (30GB RAM) A/B finding:
+        # Enabling fast_disk while 15GB pinned memory is active starves Linux page cache
+        # and slows Krea2 from 88.4s -> 114.5s. Only auto-enable btrfs NVMe fast_disk
+        # when pinned memory is disabled (where it achieves 109.7s cold / 87.3s warm with
+        # -96% major page faults and -14GB RSS) or when explicitly forced via env var.
+        import comfy.model_management as mm
+        from . import config
+
+        if not mm.DISABLE_PINNED_MEMORY and not config.FORCE_STORAGE_FAST_DISK:
+            return None
         try:
             real_path = os.path.realpath(path)
         except OSError:

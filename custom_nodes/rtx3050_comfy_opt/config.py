@@ -16,6 +16,7 @@ def _env_bool(name: str, default: bool) -> bool:
 
 ENABLED = _env_bool("RTX3050_OPT_ENABLE", True)
 PATCH_STORAGE = _env_bool("RTX3050_OPT_STORAGE", True)
+FORCE_STORAGE_FAST_DISK = _env_bool("RTX3050_OPT_FORCE_FAST_DISK", False)
 PATCH_ANIMA = _env_bool("RTX3050_OPT_ANIMA", True)
 ANIMA_GELU_TANH_FUSE = _env_bool("RTX3050_OPT_ANIMA_GELU_TANH", False)
 PATCH_KREA2 = _env_bool("RTX3050_OPT_KREA2", True)

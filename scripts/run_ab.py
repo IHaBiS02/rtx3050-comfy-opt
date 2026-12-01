@@ -616,7 +616,7 @@ def main():
                 ("run3_warm_new_prompt", 60324632596897, ANIMA_BASE_PROMPT + ", soft lighting"),
             ][:args.runs]
             for idx, (rname, seed, pos) in enumerate(run_specs):
-                save_pref = tmp_prefix if (args.save_img and idx == len(run_specs) - 1) else None
+                save_pref = tmp_prefix if (args.save_img and idx == 0) else None
                 prompt, labels = build_anima_prompt(
                     seed=seed, positive_text=pos, unet_name=args.unet,
                     compile_backend=args.compile, save_prefix=save_pref,
@@ -649,7 +649,7 @@ def main():
             matches = sorted(glob.glob(os.path.join(COMFY_DIR, "output", f"{tmp_prefix}*.png")))
             if matches:
                 os.makedirs(os.path.dirname(args.save_img), exist_ok=True)
-                shutil.copy2(matches[-1], args.save_img)
+                shutil.copy2(matches[0], args.save_img)
                 results["saved_image"] = args.save_img
 
     finally:
