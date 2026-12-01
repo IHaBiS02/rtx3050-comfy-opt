@@ -1,0 +1,260 @@
+{
+  "name": "krea2_ref",
+  "workflow": "krea2",
+  "unet": "krea2_hybrid_int8_convrot",
+  "compile": null,
+  "comfy_args": [
+    "--enable-manager",
+    "--preview-method",
+    "auto",
+    "--use-ck-attention",
+    "--fast",
+    "fp16_accumulation",
+    "--disable-pinned-memory",
+    "--fast-disk"
+  ],
+  "extra_env": [],
+  "runs": [
+    {
+      "run_name": "run1_cold",
+      "error": null,
+      "exec_wall_s": 109.06,
+      "cached_nodes": [],
+      "node_timings": [
+        {
+          "node_id": "6",
+          "label": "Krea2AnimeCapgen",
+          "duration_s": 12.1615
+        },
+        {
+          "node_id": "12",
+          "label": "12",
+          "duration_s": 0.0034
+        },
+        {
+          "node_id": "7",
+          "label": "7",
+          "duration_s": 0.0034
+        },
+        {
+          "node_id": "3",
+          "label": "VAELoader",
+          "duration_s": 0.1832
+        },
+        {
+          "node_id": "21",
+          "label": "21",
+          "duration_s": 0.0077
+        },
+        {
+          "node_id": "5",
+          "label": "5",
+          "duration_s": 0.0077
+        },
+        {
+          "node_id": "4",
+          "label": "4",
+          "duration_s": 0.0091
+        },
+        {
+          "node_id": "11",
+          "label": "11",
+          "duration_s": 0.0174
+        },
+        {
+          "node_id": "2",
+          "label": "CLIPLoader",
+          "duration_s": 0.6211
+        },
+        {
+          "node_id": "10",
+          "label": "CLIPTextEncode (Neg)",
+          "duration_s": 4.6253
+        },
+        {
+          "node_id": "9",
+          "label": "CLIPTextEncode (Pos)",
+          "duration_s": 1.518
+        },
+        {
+          "node_id": "1",
+          "label": "UNETLoader (Raw)",
+          "duration_s": 1.1924
+        },
+        {
+          "node_id": "8",
+          "label": "8",
+          "duration_s": 0.0125
+        },
+        {
+          "node_id": "13",
+          "label": "KSamplerAdvanced (Raw 0-2)",
+          "duration_s": 34.2144
+        },
+        {
+          "node_id": "19",
+          "label": "19",
+          "duration_s": 0.0047
+        },
+        {
+          "node_id": "17",
+          "label": "UNETLoader (Turbo)",
+          "duration_s": 1.2491
+        },
+        {
+          "node_id": "18",
+          "label": "18",
+          "duration_s": 0.0185
+        },
+        {
+          "node_id": "20",
+          "label": "KSamplerAdvanced (Turbo 2-8)",
+          "duration_s": 49.8621
+        },
+        {
+          "node_id": "14",
+          "label": "VAEDecode",
+          "duration_s": 2.0081
+        }
+      ],
+      "sampler_steps": {
+        "13": {
+          "label": "KSamplerAdvanced (Raw 0-2)",
+          "node_duration_s": 34.2144,
+          "max_steps": 2,
+          "inter_step_s": [
+            16.4887
+          ],
+          "steady_step_median_s": 16.4887,
+          "steady_step_avg_s": 16.4887,
+          "overall_s_per_step": 17.1072
+        },
+        "20": {
+          "label": "KSamplerAdvanced (Turbo 2-8)",
+          "node_duration_s": 49.8621,
+          "max_steps": 6,
+          "inter_step_s": [
+            8.1319,
+            8.2657,
+            8.2283,
+            8.1906,
+            8.1846
+          ],
+          "steady_step_median_s": 8.2095,
+          "steady_step_avg_s": 8.2173,
+          "overall_s_per_step": 8.3103
+        }
+      },
+      "telemetry_all": {
+        "count": 437,
+        "gpu_util_pct": {
+          "avg": 79.09,
+          "median": 100.0,
+          "max": 100.0
+        },
+        "mem_util_pct": {
+          "avg": 76.09,
+          "median": 100.0,
+          "max": 100.0
+        },
+        "vram_used_mib": {
+          "avg": 2482.84,
+          "median": 2909.0,
+          "max": 3741.0
+        },
+        "power_w": {
+          "avg": 36.44,
+          "median": 44.44,
+          "max": 45.1
+        },
+        "temp_c": {
+          "avg": 64.78,
+          "median": 69.5,
+          "max": 71.81
+        },
+        "sm_mhz": {
+          "avg": 1230.79,
+          "median": 1335.0,
+          "max": 1680.0
+        },
+        "proc_rss_mib": {
+          "avg": 6349.74,
+          "median": 5397.54,
+          "max": 9054.78
+        },
+        "proc_swap_mib": {
+          "avg": 9.77,
+          "median": 13.45,
+          "max": 13.7
+        },
+        "sys_mem_avail_mib": {
+          "avg": 20012.65,
+          "median": 19851.39,
+          "max": 23154.61
+        },
+        "sys_swap_used_mib": {
+          "avg": 13650.79,
+          "median": 13657.55,
+          "max": 13662.92
+        },
+        "proc_majflt_delta": 2082
+      },
+      "telemetry_samplers": {
+        "count": 336,
+        "gpu_util_pct": {
+          "avg": 97.27,
+          "median": 100.0,
+          "max": 100.0
+        },
+        "mem_util_pct": {
+          "avg": 94.73,
+          "median": 100.0,
+          "max": 100.0
+        },
+        "vram_used_mib": {
+          "avg": 2929.55,
+          "median": 2909.0,
+          "max": 3741.0
+        },
+        "power_w": {
+          "avg": 43.24,
+          "median": 44.56,
+          "max": 45.1
+        },
+        "temp_c": {
+          "avg": 68.74,
+          "median": 70.08,
+          "max": 71.81
+        },
+        "sm_mhz": {
+          "avg": 1353.93,
+          "median": 1342.0,
+          "max": 1680.0
+        },
+        "proc_rss_mib": {
+          "avg": 7257.24,
+          "median": 8544.44,
+          "max": 8551.32
+        },
+        "proc_swap_mib": {
+          "avg": 12.06,
+          "median": 13.45,
+          "max": 13.7
+        },
+        "sys_mem_avail_mib": {
+          "avg": 19541.72,
+          "median": 19071.35,
+          "max": 20412.9
+        },
+        "sys_swap_used_mib": {
+          "avg": 13654.54,
+          "median": 13657.96,
+          "max": 13662.92
+        },
+        "proc_majflt_delta": 615
+      }
+    }
+  ],
+  "server_startup_s": 18.052,
+  "saved_image": "benchmarks/ab/img_krea2_ref.png"
+}
