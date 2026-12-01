@@ -40,7 +40,7 @@ ln -s /run/host/home/justpain02/distrobox/comfyui-home/rtx3050-comfy-opt \
 | `RTX3050_OPT_MOSS_CACHE_TE` | `1` | Runtime | MOSS-Image `TextEmbedder` 비트 일치 정확 캐싱 토글 |
 | `RTX3050_OPT_MOSS_CACHE_ROPE` | `1` | Runtime | MOSS-Image RoPE 주파수 테이블 캐싱 토글 |
 | `RTX3050_OPT_MOSS_FUSE_RESIDUAL` | `1` | Runtime | MOSS-Image 42블록 `proj["o"]` (`K=3072`) GEMM residual 퓨전 (`ffn_down` `K=8192`는 `addcmul_` 유지) |
-| `RTX3050_OPT_SDXL` | `1` | Runtime | SDXL (eps/v-pred/Flow Matching) 스코프 `fp16_acc` + Triton `GEGLU` + 하이브리드 어텐션 + 동기화 없는(70→1회) Cross-Attn KV 캐시 |
+| `RTX3050_OPT_SDXL` | `1` | Runtime | SDXL (eps/v-pred/Flow Matching) 스코프 `fp16_acc` + Triton `GEGLU` + 하이브리드 어텐션 + 역순 LRU(70→0~2회) Cross-Attn KV 캐시 |
 | `RTX3050_OPT_SDXL_CUDNN_BENCH` | `1` | Runtime | SDXL `UNetModel.forward` 스코프 한정 `cudnn.benchmark=True` (해상도당 첫 1회 ~25초 탐색, 동일 해상도 Warm 6장째부터 손익분기) |
 | `RTX3050_OPT_TRITON` | `1` | Runtime | 커스텀 Triton 커널 (`silu_mul_inplace` / `sigmoid_mul_inplace` / `fused_situ` / `fused_geglu_packed`) 사용 |
 | `RTX3050_OPT_KREA2_GQA` | `1` | Runtime | `repeat_interleave(4)` 제거 및 네이티브 GQA (`enable_gqa=True`) 사용 |

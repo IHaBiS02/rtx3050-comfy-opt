@@ -157,7 +157,22 @@ def test_3_anima_forward_hooks_full():
     assert seen["drop"] == 2 and seen["act"] == 2, f"Child Identity dropout / mlp.activation hooks missed: {seen}"
     assert seen["mlp_ndim"] == 5, f"MLP hook received {seen['mlp_ndim']}D instead of upstream 5D!"
     assert not torch.equal(out_hooked, out_child_only) and not torch.equal(out_child_only, out_plain)
-    print("[PASS] 3. Anima self_attn, output_proj, Identity dropout, mlp.activation & 5D MLP hooks verified")
+
+    # Also verify q_norm/k_norm hooks with RoPE AND cross-attn k_proj/v_proj hooks even after KV cache warmup!
+    rope_emb = torch.eye(2, device=DEVICE, dtype=torch.float32).view(1, 1, 1, 1, 2, 2).expand(1, 16, 1, 16, 2, 2).contiguous()
+    norm_seen = {"qn": 0, "kn": 0, "kp": 0, "vp": 0}
+    with torch.inference_mode():
+        # Warm Cross-Attention KV cache first
+        out_base_rope = blk(x.clone(), emb, ctx, rope_emb_L_1_1_D=rope_emb, transformer_options={"_rtx3050_uniform_t": True})
+        hqn = blk.self_attn.q_norm.register_forward_hook(lambda m, i, o: (norm_seen.__setitem__("qn", norm_seen["qn"] + 1), o * 1.5)[1])
+        hkn = blk.self_attn.k_norm.register_forward_hook(lambda m, i, o: (norm_seen.__setitem__("kn", norm_seen["kn"] + 1), o * 1.5)[1])
+        hkp = blk.cross_attn.k_proj.register_forward_hook(lambda m, i, o: (norm_seen.__setitem__("kp", norm_seen["kp"] + 1), o * 2.0)[1])
+        hvp = blk.cross_attn.v_proj.register_forward_hook(lambda m, i, o: (norm_seen.__setitem__("vp", norm_seen["vp"] + 1), o * 2.0)[1])
+        out_norm_hooked = blk(x.clone(), emb, ctx, rope_emb_L_1_1_D=rope_emb, transformer_options={"_rtx3050_uniform_t": True})
+        hqn.remove(); hkn.remove(); hkp.remove(); hvp.remove()
+    assert all(v == 1 for v in norm_seen.values()), f"q_norm/k_norm/k_proj/v_proj hooks skipped: {norm_seen}"
+    assert not torch.equal(out_base_rope, out_norm_hooked), "q_norm/k_proj hook output change ignored!"
+    print("[PASS] 3. Anima self_attn, output_proj, Identity dropout, q/k_norm (RoPE), k/v_proj, mlp.activation & 5D MLP hooks verified")
 
 
 def test_4_anima_dit_entry_b2_same_and_diff_timesteps():
@@ -496,15 +511,15 @@ def test_10_regional_compile_branch_isolation_and_prior_patch():
 
     # Apply RegionalCompile (mocking torch.compile as an identity wrapper so we verify actual dispatch)
     node = nodes.RTX3050RegionalCompile()
+    x = torch.ones(4)
     with patch("torch.compile", side_effect=lambda fn, **kw: (lambda x, _f=fn, _kw=kw: _f(x))):
         (m_comp_a,) = node.apply(m_branch_a, mode="default", dynamic=True)
+        # Patch branch A ONTO the shared model FIRST, then compile branch B while A is active!
+        m_comp_a.patch_model()
+        out_a = base.diffusion_model.blocks[0].forward(x)
         (m_comp_b,) = node.apply(m_orig, mode="default", dynamic=True)
         (m_comp_c,) = node.apply(m_branch_c, mode="default", dynamic=True)
-
-    x = torch.ones(4)
-    m_comp_a.patch_model()
-    out_a = base.diffusion_model.blocks[0].forward(x)
-    m_comp_a.unpatch_model()
+        m_comp_a.unpatch_model()
 
     m_comp_b.patch_model()
     out_b = base.diffusion_model.blocks[0].forward(x)
@@ -517,10 +532,10 @@ def test_10_regional_compile_branch_isolation_and_prior_patch():
     out_orig = base.diffusion_model.blocks[0].forward(x)
 
     assert torch.allclose(out_a, torch.full((4,), 11.0)), f"Prior .forward patch lost in branch A: {out_a}"
-    assert torch.allclose(out_b, torch.ones(4)), f"Branch B polluted: {out_b}"
+    assert torch.allclose(out_b, torch.ones(4)), f"Branch B captured active Branch A patch!: {out_b}"
     assert torch.allclose(out_c, torch.full((4,), 5.0)), f"Replaced parent block weights lost in branch C: {out_c}"
     assert torch.allclose(out_orig, torch.ones(4))
-    print("[PASS] 10. RTX3050RegionalCompile preserves .forward & parent block replacements & isolates branches")
+    print("[PASS] 10. RTX3050RegionalCompile preserves .forward & parent block patches even when another branch is active")
 
 
 def test_11_triton_jit_failure_fallback():

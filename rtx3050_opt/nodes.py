@@ -70,7 +70,10 @@ class RTX3050RegionalCompile:
                 target_fwd = m.object_patches[patch_path]
                 target_identity = target_fwd
             else:
-                target_fwd = block.forward
+                # Use get_model_object() so if another cloned branch currently has an active
+                # `.forward` patch on the shared model, we resolve the original from shared
+                # `object_patches_backup` instead of capturing the other branch's patched fn.
+                target_fwd = m.get_model_object(patch_path)
                 raw_fn = getattr(target_fwd, "__func__", target_fwd)
                 target_identity = (block, raw_fn)
 

@@ -124,6 +124,10 @@ def install() -> bool:
             and context.is_cuda
             and (context.numel() * context.element_size() <= _MAX_CTX_BYTES)
             and not transformer_options.get("patches")
+            and not getattr(self.to_k, "_forward_hooks", None)
+            and not getattr(self.to_k, "_forward_pre_hooks", None)
+            and not getattr(self.to_v, "_forward_hooks", None)
+            and not getattr(self.to_v, "_forward_pre_hooks", None)
         ):
             patch_uuid = transformer_options.get("_rtx3050_patch_uuid")
             wsig = build_weight_signature((self.to_k, self.to_v), patch_uuid)

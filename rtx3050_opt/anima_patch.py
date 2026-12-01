@@ -134,6 +134,10 @@ def install() -> bool:
             and not comfy.model_management.in_training
             and k_input.is_cuda
             and (k_input.numel() * k_input.element_size() <= _MAX_CROSS_CTX_BYTES)
+            and not _has_forward_hooks(self.k_proj)
+            and not _has_forward_hooks(self.v_proj)
+            and not _has_forward_hooks(self.k_norm)
+            and not _has_forward_hooks(self.v_norm)
         ):
             patch_uuid = transformer_options.get("_rtx3050_patch_uuid")
             wsig = build_weight_signature((self.k_proj, self.v_proj, self.k_norm, self.v_norm), patch_uuid)
@@ -227,28 +231,34 @@ def install() -> bool:
 
         v = self.v_norm(v)
         if self.is_selfattn and rope_emb is not None:
-            q_scale, _, q_offload_stream = comfy.ops.cast_bias_weight(self.q_norm, q, offloadable=True)
-            k_scale, _, k_offload_stream = comfy.ops.cast_bias_weight(self.k_norm, k, offloadable=True)
-            can_inplace_rope = (
-                not comfy.model_management.in_training
-                and not torch.is_grad_enabled()
-                and not q.requires_grad
-                and not k.requires_grad
-            )
-            if can_inplace_rope:
-                qs_in = q_scale.detach()
-                ks_in = k_scale.detach()
-                if is_split:
-                    q = ck.rms_rope_split_half1_(q, rope_emb.detach(), qs_in, self.q_norm.eps)
-                    k = ck.rms_rope_split_half1_(k, rope_emb.detach(), ks_in, self.k_norm.eps)
-                elif q.is_contiguous() and k.is_contiguous():
-                    q, k = ck.rms_rope_split_half_(q, k, rope_emb.detach(), qs_in, ks_in, self.q_norm.eps)
+            if _has_forward_hooks(self.q_norm) or _has_forward_hooks(self.k_norm):
+                # Preserve forward hooks and hook-modified outputs on q_norm / k_norm
+                q = self.q_norm(q)
+                k = self.k_norm(k)
+                q, k = ck.apply_rope_split_half(q, k, rope_emb)
+            else:
+                q_scale, _, q_offload_stream = comfy.ops.cast_bias_weight(self.q_norm, q, offloadable=True)
+                k_scale, _, k_offload_stream = comfy.ops.cast_bias_weight(self.k_norm, k, offloadable=True)
+                can_inplace_rope = (
+                    not comfy.model_management.in_training
+                    and not torch.is_grad_enabled()
+                    and not q.requires_grad
+                    and not k.requires_grad
+                )
+                if can_inplace_rope:
+                    qs_in = q_scale.detach()
+                    ks_in = k_scale.detach()
+                    if is_split:
+                        q = ck.rms_rope_split_half1_(q, rope_emb.detach(), qs_in, self.q_norm.eps)
+                        k = ck.rms_rope_split_half1_(k, rope_emb.detach(), ks_in, self.k_norm.eps)
+                    elif q.is_contiguous() and k.is_contiguous():
+                        q, k = ck.rms_rope_split_half_(q, k, rope_emb.detach(), qs_in, ks_in, self.q_norm.eps)
+                    else:
+                        q, k = ck.rms_rope_split_half(q, k, rope_emb, q_scale, k_scale, self.q_norm.eps)
                 else:
                     q, k = ck.rms_rope_split_half(q, k, rope_emb, q_scale, k_scale, self.q_norm.eps)
-            else:
-                q, k = ck.rms_rope_split_half(q, k, rope_emb, q_scale, k_scale, self.q_norm.eps)
-            comfy.ops.uncast_bias_weight(self.q_norm, q_scale, None, q_offload_stream)
-            comfy.ops.uncast_bias_weight(self.k_norm, k_scale, None, k_offload_stream)
+                comfy.ops.uncast_bias_weight(self.q_norm, q_scale, None, q_offload_stream)
+                comfy.ops.uncast_bias_weight(self.k_norm, k_scale, None, k_offload_stream)
         else:
             q = self.q_norm(q)
             k = self.k_norm(k)
