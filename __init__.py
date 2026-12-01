@@ -1,13 +1,14 @@
-"""rtx3050_comfy_opt — Transparent runtime optimization extension for ComfyUI on RTX 3050 Laptop.
+"""rtx3050-comfy-opt — ComfyUI-Manager compatible runtime optimization extension.
 
-Loaded without modifying any files inside ComfyUI/ via:
-    --extra-model-paths-config /path/to/rtx3050-comfy-opt/extra_model_paths.yaml
+Automatically applies runtime kernel fusions and memory optimizations for
+RTX 3050 4GB Laptop (10DE:25AB, 64-bit GDDR6, Zagitta/gpu-unlock) on startup
+without modifying any files inside ComfyUI/.
 """
 
 import logging
 
-from . import config
-from .nodes import NODE_CLASS_MAPPINGS, NODE_DISPLAY_NAME_MAPPINGS
+from .rtx3050_opt import config
+from .rtx3050_opt.nodes import NODE_CLASS_MAPPINGS, NODE_DISPLAY_NAME_MAPPINGS
 
 logger = logging.getLogger("rtx3050_comfy_opt")
 
@@ -19,21 +20,21 @@ def _install_all():
 
     if config.PATCH_STORAGE:
         try:
-            from . import storage_patch
+            from .rtx3050_opt import storage_patch
             storage_patch.install()
         except Exception as e:
             logger.warning("[rtx3050_comfy_opt] storage_patch failed: %s", e)
 
     if config.PATCH_ANIMA:
         try:
-            from . import anima_patch
+            from .rtx3050_opt import anima_patch
             anima_patch.install()
         except Exception as e:
             logger.warning("[rtx3050_comfy_opt] anima_patch failed: %s", e)
 
     if config.PATCH_KREA2:
         try:
-            from . import krea2_patch
+            from .rtx3050_opt import krea2_patch
             krea2_patch.install()
         except Exception as e:
             logger.warning("[rtx3050_comfy_opt] krea2_patch failed: %s", e)

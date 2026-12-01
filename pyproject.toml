@@ -1,0 +1,17 @@
+[project]
+name = "rtx3050-comfy-opt"
+description = "Transparent runtime kernel fusion, native GQA, Triton elementwise ops, and btrfs NVMe fast_disk optimization extension for ComfyUI (Anima & Krea2) on RTX 3050 4GB Laptop."
+version = "0.1.0"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+dependencies = []
+classifiers = ["Operating System :: OS Independent"]
+
+[project.urls]
+Repository = "https://github.com/local/rtx3050-comfy-opt"
+
+[tool.comfy]
+PublisherId = "local"
+DisplayName = "RTX 3050 ComfyUI Runtime Optimizer (Anima & Krea2)"
+Icon = ""
+includes = []

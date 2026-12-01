@@ -1,3 +1,0 @@
-rtx3050_opt:
-    base_path: /run/host/home/justpain02/distrobox/comfyui-home/rtx3050-comfy-opt
-    custom_nodes: custom_nodes
