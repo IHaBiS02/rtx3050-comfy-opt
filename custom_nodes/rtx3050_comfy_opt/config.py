@@ -1,0 +1,25 @@
+"""Runtime configuration flags for rtx3050_comfy_opt extension.
+
+All optimizations are enabled by default when the extension is loaded and can
+be individually toggled via environment variables without modifying ComfyUI.
+"""
+
+import os
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    val = os.environ.get(name)
+    if val is None:
+        return default
+    return val.strip().lower() not in ("0", "false", "no", "off", "")
+
+
+ENABLED = _env_bool("RTX3050_OPT_ENABLE", True)
+PATCH_STORAGE = _env_bool("RTX3050_OPT_STORAGE", True)
+PATCH_ANIMA = _env_bool("RTX3050_OPT_ANIMA", True)
+ANIMA_GELU_TANH_FUSE = _env_bool("RTX3050_OPT_ANIMA_GELU_TANH", False)
+PATCH_KREA2 = _env_bool("RTX3050_OPT_KREA2", True)
+KREA2_USE_TRITON = _env_bool("RTX3050_OPT_TRITON", True)
+KREA2_NATIVE_GQA = _env_bool("RTX3050_OPT_KREA2_GQA", True)
+KREA2_FUSE_RESIDUAL = _env_bool("RTX3050_OPT_KREA2_RESIDUAL", True)
+ANIMA_FUSE_RESIDUAL = _env_bool("RTX3050_OPT_ANIMA_RESIDUAL", True)
