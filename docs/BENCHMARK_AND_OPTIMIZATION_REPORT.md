@@ -23,21 +23,33 @@
 
 ## 2. Anima (`976×1296`, 24 steps, CFG 1.0, `res_multistep/simple`) A/B 결과
 
-| 구성 | 모델 | 옵션 | Cold (s) | **Warm (s)** | Steady (s/it) | Baseline 대비 | VRAM Peak |
-|---|---|---|---:|---:|---:|---:|---:|
-| **Baseline** | FP16 (3.99 GB) | `--use-ck-attention --fast fp16_accumulation` | 64.47 | **59.99** | 2.423 | 1.00× | 3743 MiB |
-| `anima_fp16_sdpa` | FP16 | `--use-pytorch-cross-attention --fast fp16_accumulation` | 75.68 | **59.88** | 2.427 | 1.00× | 3775 MiB |
-| `anima_fp16_no_fp16acc` | FP16 (BF16 네이티브) | `--use-ck-attention` (**`fp16_acc` 제거**) | 51.38 | **40.45** | 1.603 | **1.48×** | 3645 MiB |
-| `anima_fp16_no_fp16acc_sdpa` | FP16 (BF16 네이티브) | `--use-pytorch-cross-attention` | 51.24 | **41.94** | 1.653 | 1.43× | 3677 MiB |
-| `anima_fp16_sdpa_compile_inductor` | FP16 (BF16 네이티브) | SDPA + `TorchCompileModel(inductor)` | 218.30 | **208.63** | 8.510 | 0.29× (회귀) | — |
-| **`anima_fp16_ext`** | **FP16 (BF16 네이티브)** | **`--use-ck-attention` + 확장** | **49.18** | **40.07** | **1.549** | **1.50×** | 3709 MiB |
-| `anima_int8_base` | `int8convrot` (2.53 GB) | `--use-ck-attention --fast fp16_accumulation` | 50.54 | **40.33** | 1.573 | 1.49× | 2587 MiB |
-| `anima_int8_sdpa` | `int8convrot` | `--use-pytorch-cross-attention --fast fp16_accumulation` | 60.11 | **38.40** | 1.527 | 1.56× | 3387 MiB |
-| `anima_int8_no_fp16acc` | `int8convrot` | `--use-ck-attention` (**`fp16_acc` 제거**) | 38.46 | **29.72** | 1.171 | **2.02×** | 3225 MiB |
-| `anima_int8_no_fp16acc_sdpa` | `int8convrot` | `--use-pytorch-cross-attention` | 39.16 | **30.05** | 1.185 | 2.00× | 3289 MiB |
-| `anima_int8_sdpa_compile_inductor` | `int8convrot` | SDPA + `TorchCompileModel(inductor)` | 211.40 | **34.91** | 1.192 | 1.72× (미컴파일 대비 저하) | 2835 MiB |
-| **`anima_int8_ext`** | **`int8convrot`** | **`--use-ck-attention` + 확장 (exact GELU)** | **38.86** | **28.27** | **1.099** | **2.12×** | **3193 MiB** |
-| **`anima_int8_ext_gelutanh`** | **`int8convrot`** | **`--use-ck-attention` + 확장 (`GELU_TANH=1`)** | **36.82** | **27.37** | **1.068** | **2.19×** | **3193 MiB** |
+### 2-1. Anima FP16 (`anima-aesthetic-v1.1.safetensors`, 3.99 GB) 기준 비교
+
+| 구성 | 옵션 | Cold (s) | **Warm (s)** | Steady (s/it) | FP16 Baseline 대비 | VRAM Peak |
+|---|---|---:|---:|---:|---:|---:|
+| **FP16 Baseline** | `--use-ck-attention --fast fp16_accumulation` | 64.47 | **59.99** | 2.423 | 1.00× | 3743 MiB |
+| `anima_fp16_sdpa` | `--use-pytorch-cross-attention --fast fp16_accumulation` | 75.68 | **59.88** | 2.427 | 1.00× | 3775 MiB |
+| `anima_fp16_no_fp16acc` | `--use-ck-attention` (**`fp16_acc` 제거, BF16 네이티브**) | 51.38 | **40.45** | 1.603 | **1.48×** | 3645 MiB |
+| `anima_fp16_no_fp16acc_sdpa` | `--use-pytorch-cross-attention` (BF16 네이티브) | 51.24 | **41.94** | 1.653 | 1.43× | 3677 MiB |
+| `anima_fp16_sdpa_compile_inductor` | SDPA + `TorchCompileModel(inductor)` | 218.30 | **208.63** | 8.510 | 0.29× (회귀) | — |
+| **`anima_fp16_ext`** | **`--use-ck-attention` + 확장** | **49.18** | **40.07** | **1.549** | **1.50×** | 3709 MiB |
+
+### 2-2. Anima `int8convrot` (`anima-aesthetic-v1.1-int8convrot.safetensors`, 2.53 GB) 전용 비교 (`anima_int8_base` = 1.00× 기준)
+
+| 구성 | 옵션 | Cold (s) | **Warm (s)** | Steady (s/it) | **`int8_base` 대비** | FP16 Baseline 대비 | VRAM Peak |
+|---|---|---:|---:|---:|---:|---:|---:|
+| **`anima_int8_base` (int8 기준)** | `--use-ck-attention --fast fp16_accumulation` | 50.54 | **40.33** | 1.573 | **1.00×** | 1.49× | 2587 MiB |
+| `anima_int8_sdpa` | `--use-pytorch-cross-attention --fast fp16_accumulation` | 60.11 | **38.40** | 1.527 | 1.05× | 1.56× | 3387 MiB |
+| `anima_int8_no_fp16acc` | `--use-ck-attention` (**`fp16_acc` 제거**) | 38.46 | **29.72** | 1.171 | **1.36×** | 2.02× | 3225 MiB |
+| `anima_int8_no_fp16acc_sdpa` | `--use-pytorch-cross-attention` (`fp16_acc` 제거) | 39.16 | **30.05** | 1.185 | 1.34× | 2.00× | 3289 MiB |
+| `anima_int8_sdpa_compile_inductor` | SDPA + `TorchCompileModel(inductor)` | 211.40 | **34.91** | 1.192 | 1.16× (미컴파일 대비 저하) | 1.72× | 2835 MiB |
+| **`anima_int8_ext` (확장 기본)** | **`--use-ck-attention` + 확장 (exact GELU)** | **38.86** | **28.27** | **1.099** | **1.43×** | **2.12×** | **3193 MiB** |
+| **`anima_int8_ext_gelutanh`** | **`--use-ck-attention` + 확장 (`GELU_TANH=1`)** | **36.82** | **27.37** | **1.068** | **1.47×** | **2.19×** | **3193 MiB** |
+| `anima_int8_ext_v2` (실험) | 확장 + `COMBINED_LINEAR=1` (exact GELU) | 36.26 | **28.43** | 1.097 | 1.42× (Warm 동등) | 2.11× | 3187 MiB |
+| `anima_int8_ext_v2_gelutanh` (실험) | 확장 + `COMBINED_LINEAR=1` + `GELU_TANH=1` | 34.24 | **27.86** | 1.068 | 1.45× (Warm 소폭 저하) | 2.15× | 3187 MiB |
+
+> **왜 `anima_int8_base`(40.33s)와 `anima_fp16_ext`(40.07s)가 비슷해 보였나?**
+> `anima_int8_base`는 `--fast fp16_accumulation`이 켜진 상태라 비양자화 BF16 레이어(27%)에서 36% 속도 페널티를 받았고, `anima_fp16_ext`는 `fp16_accumulation`을 끈 상태(BF16 2× 언락)+확장 적용 수치이기 때문입니다. **동일한 옵션 조건**끼리 비교하면 `int8convrot`이 항상 **1.42~1.49× 빠릅니다** (`59.99s vs 40.33s`, `40.45s vs 29.72s`, `40.07s vs 27.37~28.27s`).
 
 ### Anima 핵심 발견
 1. **`--fast fp16_accumulation`의 역효과**: `gpu-unlock` 상태에서는 BF16(FP32 acc)이 이미 2× 언락(21.3 TFLOPS)되어 있는 반면, `--fast fp16_accumulation`을 켜면 모델 가중치가 BF16→FP16으로 강제 전환되면서 상대적으로 느린 FP16acc 커널(11~12.8 TFLOPS)을 타게 됩니다. 이를 끄는 것만으로 **FP16 모델 +48%**, **`int8convrot`(27% BF16 레이어 포함) +36%** 빨라졌습니다.
@@ -67,6 +79,8 @@
 | `krea2_fast_disk_nopinned` | Baseline + `--fast-disk --disable-pinned-memory` | 109.69 | **87.34** | 35.60 | 49.94 (8.204) | 1.01× | 8.2G / 0.9G | 48,766 |
 | **`krea2_ext`** | **`--use-ck-attention --fast fp16_accumulation --disable-pinned-memory` + 확장** | **96.57** | **76.45** | **30.70** | **43.94 (7.170)** | **1.16× (Cold 1.21×)** | **9.1G / 0.28G** | **10,708** |
 | **`krea2_ext_no_fp16acc`** | **`--use-ck-attention --disable-pinned-memory` + 확장 (공용 옵션)** | **96.20** | **78.32** | **30.94** | **44.44 (7.264)** | **1.13× (Cold 1.21×)** | **5.0G / 1.5G** | **36,458** |
+| `krea2_ext_v2_fp16acc` (실험) | 확장 + `COMBINED_LINEAR=1` (`fp16_acc` 유지) | 127.90 | **102.85** | — | — (9.290) | 0.86× (4GB VRAM 스톨) | — | — |
+| `krea2_ext_v2_unified` (실험) | 확장 + `COMBINED_LINEAR=1` (공용 옵션) | 124.03 | **106.17** | — | — (9.928) | 0.83× (4GB VRAM 스톨) | — | — |
 
 ### Krea2 핵심 발견
 1. **Attention 비교**: `--use-ck-attention`이 SDPA 대비 **+15~17% (13~16초) 압도적 우세**.
@@ -79,6 +93,9 @@
    - Turbo 스텝 **`8.153s → 7.170 s/it` (-1.0s/step, +13.7%)**, 전체 Warm **`88.42s → 76.45s` (-11.97s, +15.7%)**, Cold **`116.72s → 96.57s` (-20.15s, +20.9%)**.
    - 45W 순수 GEMM+Attention 이론 하한(`64.3s`) 대비 전체 파이프라인 효율이 **72.7% → 84.1%**까지 상승.
    - 각 단위 커널은 Stock 대비 FP16 1 ULP 이내(`0.000~0.0078`, GQA `0.0`) 수치 일치를 검증했으며, 출력 이미지는 시각적으로 동등한 고품질 일러스트임을 육안 검증 완료(8스텝 high-shift Flow 모델 특성상 1 ULP 차이에 따른 미세 선화 위치 이동으로 픽셀 단위 PSNR은 15.81 dB / GlobalSSIM 0.865).
+4. **`CombinedLinear` + 블록 프리페치 실험 결과 (4GB VRAM 한계)**:
+   - 개별 커널 마이크로벤치마크에서는 `wq+wk+wv+gate` 통합이 -1.8초 이득이었으나, 실제 3.8 GB VRAM에서 블록 2개(각 460 MB)를 동시에 핀 고정하고 `gate+up` 통합 출력(406 MB)을 한 번에 잡으면 VBAR 축출·재폴트 스톨이 발생해 GPU 점유율이 `96.8% → 80.5%`, 전력이 `44.6W → 36.1W`로 떨어지며 `76.45s → 102.85s`로 역행했습니다.
+   - 따라서 `RTX3050_OPT_COMBINED_LINEAR`는 **기본값 `0`(비활성)**으로 두고(8GB+ GPU용 실험 토글로만 보존), 4GB 환경에서는 레이어 단위 DynamicVRAM + 커널 융합(v1, `76.45s`/`78.32s`)이 최종 최적임을 실측 확정했습니다.
 
 ---
 

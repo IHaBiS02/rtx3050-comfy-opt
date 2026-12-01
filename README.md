@@ -32,6 +32,7 @@ ln -s /run/host/home/justpain02/distrobox/comfyui-home/rtx3050-comfy-opt \
 | `RTX3050_OPT_KREA2` | `1` | Runtime | Krea2 `ck.rms_adaln` + contiguous in-place `ck.rms_rope_` + 네이티브 GQA + Triton SwiGLU/Gate + GEMM epilogue residual |
 | `RTX3050_OPT_TRITON` | `1` | Runtime | Krea2용 커스텀 Triton `silu_mul_inplace` / `sigmoid_mul_inplace` 사용 |
 | `RTX3050_OPT_KREA2_GQA` | `1` | Runtime | `repeat_interleave(4)` 제거 및 네이티브 GQA (`enable_gqa=True`) 사용 |
+| `RTX3050_OPT_COMBINED_LINEAR` | `0` | Runtime | `CombinedLinear` + 블록 프리페치 (4GB VRAM에서는 VBAR 축출 스톨로 역효과, 8GB+ GPU용 실험 옵션) |
 
 ## 디렉터리 구조
 
