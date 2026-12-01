@@ -57,6 +57,27 @@ if TRITON_AVAILABLE:
         res = o * tl.sigmoid(g)
         tl.store(out_ptr + offs, res, mask=mask)
 
+    @triton.jit
+    def _sigmoid_mul_inplace_2d_kernel(
+        out_ptr,
+        gate_ptr,
+        M,
+        N,
+        out_stride_m,
+        gate_stride_m,
+        BLOCK_N: tl.constexpr,
+    ):
+        row = tl.program_id(0)
+        col_blk = tl.program_id(1)
+        cols = col_blk * BLOCK_N + tl.arange(0, BLOCK_N)
+        mask = (row < M) & (cols < N)
+        o_offs = row * out_stride_m + cols
+        g_offs = row * gate_stride_m + cols
+        o = tl.load(out_ptr + o_offs, mask=mask).to(tl.float32)
+        g = tl.load(gate_ptr + g_offs, mask=mask).to(tl.float32)
+        res = o * tl.sigmoid(g)
+        tl.store(out_ptr + o_offs, res, mask=mask)
+
 
 def fused_silu_mul_inplace(gate: torch.Tensor, up: torch.Tensor, use_triton: bool = True) -> torch.Tensor:
     """Computes `gate = silu(gate) * up` in-place in a single memory pass."""
@@ -81,22 +102,40 @@ def fused_silu_mul_inplace(gate: torch.Tensor, up: torch.Tensor, use_triton: boo
 
 
 def fused_sigmoid_mul_inplace(out: torch.Tensor, gate: torch.Tensor, use_triton: bool = True) -> torch.Tensor:
-    """Computes `out = out * sigmoid(gate)` in-place in a single memory pass."""
+    """Computes `out = out * sigmoid(gate)` in-place in a single memory pass.
+
+    Supports both contiguous tensors and strided `gate` slices from CombinedLinear
+    (`qkvg.split(..., dim=-1)`) with zero intermediate copy.
+    """
     if (
         use_triton
         and TRITON_AVAILABLE
         and out.is_cuda
         and gate.is_cuda
         and out.is_contiguous()
-        and gate.is_contiguous()
         and out.dtype == gate.dtype
         and out.shape == gate.shape
     ):
-        n = out.numel()
-        BLOCK_SIZE = 1024
-        grid = (triton.cdiv(n, BLOCK_SIZE),)
-        _sigmoid_mul_inplace_kernel[grid](out, gate, n, BLOCK_SIZE=BLOCK_SIZE)
-        return out
-    gate.sigmoid_()
-    out.mul_(gate)
+        if gate.is_contiguous():
+            n = out.numel()
+            BLOCK_SIZE = 1024
+            grid = (triton.cdiv(n, BLOCK_SIZE),)
+            _sigmoid_mul_inplace_kernel[grid](out, gate, n, BLOCK_SIZE=BLOCK_SIZE)
+            return out
+        # Handle 2D/3D strided gate slice along last dim (stride(-1) == 1) without copying
+        if (
+            gate.stride(-1) == 1
+            and (
+                gate.ndim == 2
+                or (gate.ndim == 3 and (gate.shape[0] == 1 or gate.stride(0) == gate.shape[1] * gate.stride(1)))
+            )
+        ):
+            N = out.shape[-1]
+            M = out.numel() // N
+            gate_stride_m = gate.stride(-2)
+            BLOCK_N = 1024
+            grid = (M, triton.cdiv(N, BLOCK_N))
+            _sigmoid_mul_inplace_2d_kernel[grid](out, gate, M, N, N, gate_stride_m, BLOCK_N=BLOCK_N)
+            return out
+    out.mul_(torch.sigmoid(gate))
     return out
