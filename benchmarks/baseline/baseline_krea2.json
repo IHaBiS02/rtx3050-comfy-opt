@@ -1,0 +1,985 @@
+{
+  "workflow": "krea2",
+  "launch_args": [
+    "--enable-manager",
+    "--preview-method",
+    "auto",
+    "--use-ck-attention",
+    "--fast",
+    "fp16_accumulation"
+  ],
+  "server_log": "/home/justpain02/distrobox/comfyui-home/.gemini/antigravity-cli/brain/c84208ae-155f-4962-bf06-3933589b61d3/scratch/server_krea2.log",
+  "runs": [
+    {
+      "run_name": "run1_cold",
+      "prompt_id": "d6f72450-6791-4ccd-a245-0bad2a0245f9",
+      "error": null,
+      "total_wall_s": 116.73,
+      "exec_wall_s": 116.717,
+      "cached_nodes": [],
+      "node_timings": [
+        {
+          "node_id": "6",
+          "label": "Krea2AnimeCapgen",
+          "duration_s": 7.0957
+        },
+        {
+          "node_id": "7",
+          "label": "PreviewAny (Tag info)",
+          "duration_s": 0.0007
+        },
+        {
+          "node_id": "12",
+          "label": "PreviewAny (Caption)",
+          "duration_s": 0.0007
+        },
+        {
+          "node_id": "3",
+          "label": "VAELoader (qwen_image_vae)",
+          "duration_s": 0.0842
+        },
+        {
+          "node_id": "21",
+          "label": "PrimitiveInt (Seed)",
+          "duration_s": 0.002
+        },
+        {
+          "node_id": "5",
+          "label": "PrimitiveInt (Height=1024)",
+          "duration_s": 0.0009
+        },
+        {
+          "node_id": "4",
+          "label": "PrimitiveInt (Width=1536)",
+          "duration_s": 0.0006
+        },
+        {
+          "node_id": "11",
+          "label": "EmptyLatentImage (1536x1024)",
+          "duration_s": 0.0024
+        },
+        {
+          "node_id": "2",
+          "label": "CLIPLoader (qwen3vl_4b_int8_convrot)",
+          "duration_s": 0.279
+        },
+        {
+          "node_id": "10",
+          "label": "CLIPTextEncode (Negative)",
+          "duration_s": 3.1359
+        },
+        {
+          "node_id": "9",
+          "label": "CLIPTextEncode (Positive)",
+          "duration_s": 1.4803
+        },
+        {
+          "node_id": "1",
+          "label": "UNETLoader (krea2_raw_int8_convrot)",
+          "duration_s": 0.618
+        },
+        {
+          "node_id": "8",
+          "label": "ModelSamplingFlux (Raw)",
+          "duration_s": 0.0084
+        },
+        {
+          "node_id": "13",
+          "label": "KSamplerAdvanced (Raw steps 0-2, cfg=2.5)",
+          "duration_s": 37.1593
+        },
+        {
+          "node_id": "19",
+          "label": "ConditioningZeroOut",
+          "duration_s": 0.003
+        },
+        {
+          "node_id": "17",
+          "label": "UNETLoader (krea2_turbo_int8_convrot)",
+          "duration_s": 4.8172
+        },
+        {
+          "node_id": "18",
+          "label": "ModelSamplingFlux (Turbo)",
+          "duration_s": 0.0288
+        },
+        {
+          "node_id": "20",
+          "label": "KSamplerAdvanced (Turbo steps 2-8, cfg=1.0)",
+          "duration_s": 56.8097
+        },
+        {
+          "node_id": "14",
+          "label": "VAEDecode",
+          "duration_s": 2.2874
+        }
+      ],
+      "sampler_steps": {
+        "13": {
+          "label": "KSamplerAdvanced (Raw steps 0-2, cfg=2.5)",
+          "node_duration_s": 37.1593,
+          "steps_reported": 2,
+          "max_steps": 2,
+          "inter_step_s": [
+            12.464
+          ],
+          "steady_step_avg_s": 12.464,
+          "steady_step_median_s": 12.464,
+          "steady_it_per_s": 0.0802,
+          "overall_s_per_step": 18.5797,
+          "overall_it_per_s": 0.0538
+        },
+        "20": {
+          "label": "KSamplerAdvanced (Turbo steps 2-8, cfg=1.0)",
+          "node_duration_s": 56.8097,
+          "steps_reported": 6,
+          "max_steps": 6,
+          "inter_step_s": [
+            6.4245,
+            6.1376,
+            8.2651,
+            8.2985,
+            8.2493
+          ],
+          "steady_step_avg_s": 7.475,
+          "steady_step_median_s": 8.2493,
+          "steady_it_per_s": 0.1338,
+          "overall_s_per_step": 9.4683,
+          "overall_it_per_s": 0.1056
+        }
+      },
+      "telemetry_all": {
+        "count": 450,
+        "gpu_util_pct": {
+          "avg": 79.38,
+          "median": 100.0,
+          "min": 0.0,
+          "max": 100.0
+        },
+        "mem_util_pct": {
+          "avg": 73.51,
+          "median": 96.0,
+          "min": 0.0,
+          "max": 100.0
+        },
+        "vram_used_mib": {
+          "avg": 2479.76,
+          "median": 2745.0,
+          "min": 95.0,
+          "max": 3719.0
+        },
+        "power_w": {
+          "avg": 33.9,
+          "median": 40.28,
+          "min": 6.51,
+          "max": 48.03
+        },
+        "temp_c": {
+          "avg": 71.79,
+          "median": 73.59,
+          "min": 56.72,
+          "max": 78.38
+        },
+        "sm_mhz": {
+          "avg": 933.34,
+          "median": 1005.0,
+          "min": 210.0,
+          "max": 1672.0
+        },
+        "mem_mhz": {
+          "avg": 5732.5,
+          "median": 7001.0,
+          "min": 405.0,
+          "max": 7001.0
+        },
+        "pcie_gen": {
+          "avg": 3.75,
+          "median": 4.0,
+          "min": 1.0,
+          "max": 4.0
+        },
+        "pcie_width": {
+          "avg": 4.0,
+          "median": 4.0,
+          "min": 4.0,
+          "max": 4.0
+        },
+        "proc_rss_mib": {
+          "avg": 17149.6,
+          "median": 19136.9,
+          "min": 1199.6,
+          "max": 21600.96
+        },
+        "proc_swap_mib": {
+          "avg": 4043.61,
+          "median": 4874.36,
+          "min": 0.0,
+          "max": 8347.27
+        },
+        "sys_mem_avail_mib": {
+          "avg": 6135.64,
+          "median": 4063.95,
+          "min": 1820.07,
+          "max": 23778.06
+        },
+        "sys_swap_used_mib": {
+          "avg": 10885.1,
+          "median": 12616.8,
+          "min": 5331.45,
+          "max": 15766.07
+        },
+        "proc_majflt_delta": 219345
+      },
+      "telemetry_samplers": {
+        "count": 361,
+        "gpu_util_pct": {
+          "avg": 93.89,
+          "median": 100.0,
+          "min": 0.0,
+          "max": 100.0
+        },
+        "mem_util_pct": {
+          "avg": 87.67,
+          "median": 100.0,
+          "min": 0.0,
+          "max": 100.0
+        },
+        "vram_used_mib": {
+          "avg": 2837.76,
+          "median": 2745.0,
+          "min": 2169.0,
+          "max": 3719.0
+        },
+        "power_w": {
+          "avg": 38.49,
+          "median": 42.39,
+          "min": 7.62,
+          "max": 48.03
+        },
+        "temp_c": {
+          "avg": 73.65,
+          "median": 74.31,
+          "min": 61.09,
+          "max": 78.38
+        },
+        "sm_mhz": {
+          "avg": 1030.91,
+          "median": 1005.0,
+          "min": 210.0,
+          "max": 1672.0
+        },
+        "mem_mhz": {
+          "avg": 6364.07,
+          "median": 7001.0,
+          "min": 405.0,
+          "max": 7001.0
+        },
+        "pcie_gen": {
+          "avg": 3.97,
+          "median": 4.0,
+          "min": 1.0,
+          "max": 4.0
+        },
+        "pcie_width": {
+          "avg": 4.0,
+          "median": 4.0,
+          "min": 4.0,
+          "max": 4.0
+        },
+        "proc_rss_mib": {
+          "avg": 19109.95,
+          "median": 19707.17,
+          "min": 8976.75,
+          "max": 21600.96
+        },
+        "proc_swap_mib": {
+          "avg": 4366.69,
+          "median": 5001.73,
+          "min": 0.0,
+          "max": 8158.34
+        },
+        "sys_mem_avail_mib": {
+          "avg": 4114.97,
+          "median": 2277.2,
+          "min": 1820.07,
+          "max": 17489.4
+        },
+        "sys_swap_used_mib": {
+          "avg": 11399.48,
+          "median": 12860.3,
+          "min": 5331.45,
+          "max": 15666.34
+        },
+        "proc_majflt_delta": 65209
+      },
+      "outputs": {
+        "6": {
+          "text": [
+            "anime illustration of a girl, blue eyes, two-tone pink and white long ponytail, wearing a wide-brimmed dark indigo witch hat with metallic ornate patterns and purple leaves, flashing a peace sign with one hand while holding a bloodied dagger over her shoulder, cel shading"
+          ]
+        },
+        "7": {
+          "text": [
+            "tags:\n  1girl -> implicit (every caption is solo 1girl) [general]\n  cel shading -> free phrase, inserted as written (not seen in training: probably unknown to the model)\n  white ponytail -> tag \"ponytail\" [general]\n  blue eyes -> tag \"blue eyes\" [general]\n  witch hat -> tag \"witch hat\" [general]\n  dagger -> tag \"dagger\" [general]\n~61 tokens"
+          ]
+        },
+        "12": {
+          "text": [
+            "anime illustration of a girl, blue eyes, two-tone pink and white long ponytail, wearing a wide-brimmed dark indigo witch hat with metallic ornate patterns and purple leaves, flashing a peace sign with one hand while holding a bloodied dagger over her shoulder, cel shading"
+          ]
+        },
+        "15": {
+          "images": [
+            {
+              "filename": "_bench_krea2_tmp_00001_.png",
+              "subfolder": "",
+              "type": "output",
+              "metadata": {
+                "kind": "image",
+                "width": 1536,
+                "height": 1024
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "run_name": "run2_warm_same_prompt",
+      "prompt_id": "494e3dc4-8ef3-49cd-9acd-0e81b5e3399f",
+      "error": null,
+      "total_wall_s": 88.438,
+      "exec_wall_s": 88.422,
+      "cached_nodes": [
+        "1",
+        "2",
+        "3",
+        "4",
+        "5",
+        "6",
+        "7",
+        "12",
+        "8",
+        "9",
+        "10",
+        "11",
+        "17",
+        "18",
+        "19"
+      ],
+      "node_timings": [
+        {
+          "node_id": "21",
+          "label": "PrimitiveInt (Seed)",
+          "duration_s": 0.0008
+        },
+        {
+          "node_id": "13",
+          "label": "KSamplerAdvanced (Raw steps 0-2, cfg=2.5)",
+          "duration_s": 36.4463
+        },
+        {
+          "node_id": "20",
+          "label": "KSamplerAdvanced (Turbo steps 2-8, cfg=1.0)",
+          "duration_s": 49.8396
+        },
+        {
+          "node_id": "14",
+          "label": "VAEDecode",
+          "duration_s": 1.61
+        }
+      ],
+      "sampler_steps": {
+        "13": {
+          "label": "KSamplerAdvanced (Raw steps 0-2, cfg=2.5)",
+          "node_duration_s": 36.4463,
+          "steps_reported": 2,
+          "max_steps": 2,
+          "inter_step_s": [
+            12.2639
+          ],
+          "steady_step_avg_s": 12.2639,
+          "steady_step_median_s": 12.2639,
+          "steady_it_per_s": 0.0815,
+          "overall_s_per_step": 18.2232,
+          "overall_it_per_s": 0.0549
+        },
+        "20": {
+          "label": "KSamplerAdvanced (Turbo steps 2-8, cfg=1.0)",
+          "node_duration_s": 49.8396,
+          "steps_reported": 6,
+          "max_steps": 6,
+          "inter_step_s": [
+            3.9693,
+            8.2496,
+            8.1532,
+            8.1676,
+            8.0811
+          ],
+          "steady_step_avg_s": 7.3242,
+          "steady_step_median_s": 8.1532,
+          "steady_it_per_s": 0.1365,
+          "overall_s_per_step": 8.3066,
+          "overall_it_per_s": 0.1204
+        }
+      },
+      "telemetry_all": {
+        "count": 354,
+        "gpu_util_pct": {
+          "avg": 96.89,
+          "median": 100.0,
+          "min": 0.0,
+          "max": 100.0
+        },
+        "mem_util_pct": {
+          "avg": 93.31,
+          "median": 100.0,
+          "min": 0.0,
+          "max": 100.0
+        },
+        "vram_used_mib": {
+          "avg": 2796.96,
+          "median": 2723.0,
+          "min": 595.0,
+          "max": 3235.0
+        },
+        "power_w": {
+          "avg": 41.72,
+          "median": 44.39,
+          "min": 8.12,
+          "max": 48.35
+        },
+        "temp_c": {
+          "avg": 77.45,
+          "median": 78.08,
+          "min": 66.88,
+          "max": 79.53
+        },
+        "sm_mhz": {
+          "avg": 1005.0,
+          "median": 1005.0,
+          "min": 1005.0,
+          "max": 1005.0
+        },
+        "mem_mhz": {
+          "avg": 7001.0,
+          "median": 7001.0,
+          "min": 7001.0,
+          "max": 7001.0
+        },
+        "pcie_gen": {
+          "avg": 3.98,
+          "median": 4.0,
+          "min": 2.0,
+          "max": 4.0
+        },
+        "pcie_width": {
+          "avg": 4.0,
+          "median": 4.0,
+          "min": 4.0,
+          "max": 4.0
+        },
+        "proc_rss_mib": {
+          "avg": 20947.88,
+          "median": 21474.57,
+          "min": 16294.21,
+          "max": 22396.2
+        },
+        "proc_swap_mib": {
+          "avg": 3543.44,
+          "median": 2770.13,
+          "min": 2485.04,
+          "max": 7668.85
+        },
+        "sys_mem_avail_mib": {
+          "avg": 2367.1,
+          "median": 2330.27,
+          "min": 1791.55,
+          "max": 3657.44
+        },
+        "sys_swap_used_mib": {
+          "avg": 10653.6,
+          "median": 9970.71,
+          "min": 9664.07,
+          "max": 14967.68
+        },
+        "proc_majflt_delta": 1310866
+      },
+      "telemetry_samplers": {
+        "count": 345,
+        "gpu_util_pct": {
+          "avg": 97.54,
+          "median": 100.0,
+          "min": 0.0,
+          "max": 100.0
+        },
+        "mem_util_pct": {
+          "avg": 93.99,
+          "median": 100.0,
+          "min": 0.0,
+          "max": 100.0
+        },
+        "vram_used_mib": {
+          "avg": 2823.71,
+          "median": 2723.0,
+          "min": 1265.0,
+          "max": 3235.0
+        },
+        "power_w": {
+          "avg": 41.82,
+          "median": 44.43,
+          "min": 8.12,
+          "max": 48.35
+        },
+        "temp_c": {
+          "avg": 77.46,
+          "median": 78.06,
+          "min": 66.88,
+          "max": 79.53
+        },
+        "sm_mhz": {
+          "avg": 1005.0,
+          "median": 1005.0,
+          "min": 1005.0,
+          "max": 1005.0
+        },
+        "mem_mhz": {
+          "avg": 7001.0,
+          "median": 7001.0,
+          "min": 7001.0,
+          "max": 7001.0
+        },
+        "pcie_gen": {
+          "avg": 3.99,
+          "median": 4.0,
+          "min": 2.0,
+          "max": 4.0
+        },
+        "pcie_width": {
+          "avg": 4.0,
+          "median": 4.0,
+          "min": 4.0,
+          "max": 4.0
+        },
+        "proc_rss_mib": {
+          "avg": 21017.01,
+          "median": 21680.21,
+          "min": 16294.21,
+          "max": 22396.2
+        },
+        "proc_swap_mib": {
+          "avg": 3501.68,
+          "median": 2769.5,
+          "min": 2485.04,
+          "max": 6941.57
+        },
+        "sys_mem_avail_mib": {
+          "avg": 2337.9,
+          "median": 2328.89,
+          "min": 1791.55,
+          "max": 3657.44
+        },
+        "sys_swap_used_mib": {
+          "avg": 10615.6,
+          "median": 9970.18,
+          "min": 9664.07,
+          "max": 14237.54
+        },
+        "proc_majflt_delta": 1301407
+      },
+      "outputs": {
+        "7": {
+          "text": [
+            "tags:\n  1girl -> implicit (every caption is solo 1girl) [general]\n  cel shading -> free phrase, inserted as written (not seen in training: probably unknown to the model)\n  white ponytail -> tag \"ponytail\" [general]\n  blue eyes -> tag \"blue eyes\" [general]\n  witch hat -> tag \"witch hat\" [general]\n  dagger -> tag \"dagger\" [general]\n~61 tokens"
+          ]
+        },
+        "6": {
+          "text": [
+            "anime illustration of a girl, blue eyes, two-tone pink and white long ponytail, wearing a wide-brimmed dark indigo witch hat with metallic ornate patterns and purple leaves, flashing a peace sign with one hand while holding a bloodied dagger over her shoulder, cel shading"
+          ]
+        },
+        "12": {
+          "text": [
+            "anime illustration of a girl, blue eyes, two-tone pink and white long ponytail, wearing a wide-brimmed dark indigo witch hat with metallic ornate patterns and purple leaves, flashing a peace sign with one hand while holding a bloodied dagger over her shoulder, cel shading"
+          ]
+        },
+        "15": {
+          "images": [
+            {
+              "filename": "_bench_krea2_tmp_00002_.png",
+              "subfolder": "",
+              "type": "output",
+              "metadata": {
+                "kind": "image",
+                "width": 1536,
+                "height": 1024
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "run_name": "run3_warm_new_prompt",
+      "prompt_id": "16df59a1-76d8-4a8d-875d-2127b6f9099d",
+      "error": null,
+      "total_wall_s": 90.519,
+      "exec_wall_s": 90.515,
+      "cached_nodes": [
+        "1",
+        "2",
+        "3",
+        "4",
+        "5",
+        "8",
+        "10",
+        "11",
+        "17",
+        "18"
+      ],
+      "node_timings": [
+        {
+          "node_id": "6",
+          "label": "Krea2AnimeCapgen",
+          "duration_s": 0.1358
+        },
+        {
+          "node_id": "7",
+          "label": "PreviewAny (Tag info)",
+          "duration_s": 0.0008
+        },
+        {
+          "node_id": "12",
+          "label": "PreviewAny (Caption)",
+          "duration_s": 0.0011
+        },
+        {
+          "node_id": "21",
+          "label": "PrimitiveInt (Seed)",
+          "duration_s": 0.0028
+        },
+        {
+          "node_id": "9",
+          "label": "CLIPTextEncode (Positive)",
+          "duration_s": 3.3121
+        },
+        {
+          "node_id": "13",
+          "label": "KSamplerAdvanced (Raw steps 0-2, cfg=2.5)",
+          "duration_s": 34.6241
+        },
+        {
+          "node_id": "19",
+          "label": "ConditioningZeroOut",
+          "duration_s": 0.0055
+        },
+        {
+          "node_id": "20",
+          "label": "KSamplerAdvanced (Turbo steps 2-8, cfg=1.0)",
+          "duration_s": 50.7313
+        },
+        {
+          "node_id": "14",
+          "label": "VAEDecode",
+          "duration_s": 1.4882
+        }
+      ],
+      "sampler_steps": {
+        "13": {
+          "label": "KSamplerAdvanced (Raw steps 0-2, cfg=2.5)",
+          "node_duration_s": 34.6241,
+          "steps_reported": 2,
+          "max_steps": 2,
+          "inter_step_s": [
+            12.3114
+          ],
+          "steady_step_avg_s": 12.3114,
+          "steady_step_median_s": 12.3114,
+          "steady_it_per_s": 0.0812,
+          "overall_s_per_step": 17.312,
+          "overall_it_per_s": 0.0578
+        },
+        "20": {
+          "label": "KSamplerAdvanced (Turbo steps 2-8, cfg=1.0)",
+          "node_duration_s": 50.7313,
+          "steps_reported": 6,
+          "max_steps": 6,
+          "inter_step_s": [
+            3.9312,
+            8.2582,
+            8.2018,
+            8.2731,
+            8.2141
+          ],
+          "steady_step_avg_s": 7.3757,
+          "steady_step_median_s": 8.2141,
+          "steady_it_per_s": 0.1356,
+          "overall_s_per_step": 8.4552,
+          "overall_it_per_s": 0.1183
+        }
+      },
+      "telemetry_all": {
+        "count": 362,
+        "gpu_util_pct": {
+          "avg": 95.5,
+          "median": 100.0,
+          "min": 0.0,
+          "max": 100.0
+        },
+        "mem_util_pct": {
+          "avg": 91.98,
+          "median": 100.0,
+          "min": 0.0,
+          "max": 100.0
+        },
+        "vram_used_mib": {
+          "avg": 2794.91,
+          "median": 2851.0,
+          "min": 403.0,
+          "max": 3459.0
+        },
+        "power_w": {
+          "avg": 41.96,
+          "median": 44.51,
+          "min": 13.11,
+          "max": 48.01
+        },
+        "temp_c": {
+          "avg": 78.38,
+          "median": 79.09,
+          "min": 70.47,
+          "max": 79.94
+        },
+        "sm_mhz": {
+          "avg": 1277.78,
+          "median": 1256.0,
+          "min": 750.0,
+          "max": 1672.0
+        },
+        "mem_mhz": {
+          "avg": 7001.0,
+          "median": 7001.0,
+          "min": 7001.0,
+          "max": 7001.0
+        },
+        "pcie_gen": {
+          "avg": 4.0,
+          "median": 4.0,
+          "min": 4.0,
+          "max": 4.0
+        },
+        "pcie_width": {
+          "avg": 4.0,
+          "median": 4.0,
+          "min": 4.0,
+          "max": 4.0
+        },
+        "proc_rss_mib": {
+          "avg": 20288.51,
+          "median": 20787.3,
+          "min": 16298.32,
+          "max": 22089.65
+        },
+        "proc_swap_mib": {
+          "avg": 4562.8,
+          "median": 4022.92,
+          "min": 3194.68,
+          "max": 7403.73
+        },
+        "sys_mem_avail_mib": {
+          "avg": 2434.87,
+          "median": 2344.74,
+          "min": 2045.12,
+          "max": 3862.41
+        },
+        "sys_swap_used_mib": {
+          "avg": 11834.75,
+          "median": 11386.42,
+          "min": 10118.66,
+          "max": 14495.55
+        },
+        "proc_majflt_delta": 951140
+      },
+      "telemetry_samplers": {
+        "count": 342,
+        "gpu_util_pct": {
+          "avg": 97.77,
+          "median": 100.0,
+          "min": 3.0,
+          "max": 100.0
+        },
+        "mem_util_pct": {
+          "avg": 94.76,
+          "median": 100.0,
+          "min": 1.0,
+          "max": 100.0
+        },
+        "vram_used_mib": {
+          "avg": 2827.84,
+          "median": 2851.0,
+          "min": 915.0,
+          "max": 3459.0
+        },
+        "power_w": {
+          "avg": 42.93,
+          "median": 44.53,
+          "min": 20.45,
+          "max": 48.01
+        },
+        "temp_c": {
+          "avg": 78.63,
+          "median": 79.12,
+          "min": 71.0,
+          "max": 79.78
+        },
+        "sm_mhz": {
+          "avg": 1267.47,
+          "median": 1252.0,
+          "min": 870.0,
+          "max": 1672.0
+        },
+        "mem_mhz": {
+          "avg": 7001.0,
+          "median": 7001.0,
+          "min": 7001.0,
+          "max": 7001.0
+        },
+        "pcie_gen": {
+          "avg": 4.0,
+          "median": 4.0,
+          "min": 4.0,
+          "max": 4.0
+        },
+        "pcie_width": {
+          "avg": 4.0,
+          "median": 4.0,
+          "min": 4.0,
+          "max": 4.0
+        },
+        "proc_rss_mib": {
+          "avg": 20388.62,
+          "median": 20909.91,
+          "min": 16370.75,
+          "max": 22089.65
+        },
+        "proc_swap_mib": {
+          "avg": 4502.86,
+          "median": 3868.12,
+          "min": 3194.68,
+          "max": 7311.96
+        },
+        "sys_mem_avail_mib": {
+          "avg": 2413.19,
+          "median": 2343.5,
+          "min": 2045.12,
+          "max": 3862.41
+        },
+        "sys_swap_used_mib": {
+          "avg": 11792.22,
+          "median": 11281.35,
+          "min": 10118.66,
+          "max": 14406.05
+        },
+        "proc_majflt_delta": 942578
+      },
+      "outputs": {
+        "6": {
+          "text": [
+            "anime illustration of a girl, light blue eyes, white hair in a ponytail with a single small side braid, holding an animal skull in her left hand and a pointed dagger in her right hand, wearing a large black and red witch hat adorned with a glowing peach-colored ornate halo, cel shading"
+          ]
+        },
+        "7": {
+          "text": [
+            "tags:\n  1girl -> implicit (every caption is solo 1girl) [general]\n  cel shading -> free phrase, inserted as written (not seen in training: probably unknown to the model)\n  white ponytail -> tag \"ponytail\" [general]\n  blue eyes -> tag \"blue eyes\" [general]\n  witch hat -> tag \"witch hat\" [general]\n  dagger -> tag \"dagger\" [general]\n~69 tokens"
+          ]
+        },
+        "12": {
+          "text": [
+            "anime illustration of a girl, light blue eyes, white hair in a ponytail with a single small side braid, holding an animal skull in her left hand and a pointed dagger in her right hand, wearing a large black and red witch hat adorned with a glowing peach-colored ornate halo, cel shading"
+          ]
+        },
+        "15": {
+          "images": [
+            {
+              "filename": "_bench_krea2_tmp_00003_.png",
+              "subfolder": "",
+              "type": "output",
+              "metadata": {
+                "kind": "image",
+                "width": 1536,
+                "height": 1024
+              }
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "server_startup_s": 8.52,
+  "system_stats": {
+    "system": {
+      "os": "linux",
+      "ram_total": 33168601088,
+      "ram_free": 24921751552,
+      "comfyui_version": "0.44.0",
+      "required_frontend_version": "1.58.5",
+      "installed_templates_version": "0.11.103",
+      "required_templates_version": "0.11.103",
+      "comfy_package_versions": [
+        {
+          "name": "comfyui-frontend-package",
+          "installed": "1.58.5",
+          "required": "1.58.5"
+        },
+        {
+          "name": "comfyui-workflow-templates",
+          "installed": "0.11.103",
+          "required": "0.11.103"
+        },
+        {
+          "name": "comfyui-embedded-docs",
+          "installed": "0.5.16",
+          "required": "0.5.16"
+        },
+        {
+          "name": "comfy-aimdo",
+          "installed": "0.6.0",
+          "required": "0.6.0"
+        },
+        {
+          "name": "comfy-kitchen",
+          "installed": "0.2.41",
+          "required": "0.2.41"
+        }
+      ],
+      "python_version": "3.13.16 (main, Oct  9 2026, 15:23:36) [Clang 22.1.3 ]",
+      "pytorch_version": "2.14.1+cu130",
+      "embedded_python": false,
+      "deploy_environment": "local-git",
+      "argv": [
+        "main.py",
+        "--enable-manager",
+        "--preview-method",
+        "auto",
+        "--use-ck-attention",
+        "--fast",
+        "fp16_accumulation",
+        "--listen",
+        "127.0.0.1",
+        "--port",
+        "8199"
+      ]
+    },
+    "devices": [
+      {
+        "name": "cuda:0 NVIDIA GeForce RTX 3050 4GB Laptop GPU : cudaMallocAsync",
+        "type": "cuda",
+        "index": 0,
+        "vram_total": 3976790016,
+        "vram_free": 3877502976,
+        "torch_vram_total": 0,
+        "torch_vram_free": 0
+      }
+    ]
+  }
+}
