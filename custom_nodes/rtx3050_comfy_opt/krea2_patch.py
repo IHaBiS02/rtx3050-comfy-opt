@@ -50,20 +50,29 @@ def install() -> bool:
         v = self.wv(x)
         gate = self.gate(x)
         B, L, _ = q.shape
-        q = q.view(B, L, self.heads, self.headdim).transpose(1, 2)
-        k = k.view(B, L, self.kvheads, self.headdim).transpose(1, 2)
-        v = v.view(B, L, self.kvheads, self.headdim).transpose(1, 2)
 
         if (
             not has_attn1_patch
             and freqs is not None
             and q.is_cuda
             and q.dtype in (torch.float16, torch.bfloat16)
+            and freqs.ndim == 6
+            and freqs.shape[1] == 1
         ):
+            # Keep q, k contiguous in [B, L, H, D] for coalesced in-place CUDA rms_rope_
+            q_blhd = q.view(B, L, self.heads, self.headdim)
+            k_blhd = k.view(B, L, self.kvheads, self.headdim)
+            freqs_bl1 = freqs.reshape(freqs.shape[0], freqs.shape[2], 1, freqs.shape[3], freqs.shape[4], freqs.shape[5])
             qs = comfy.model_management.cast_to(self.qknorm.qnorm.scale, dtype=q.dtype, device=q.device) + 1.0
             ks = comfy.model_management.cast_to(self.qknorm.knorm.scale, dtype=k.dtype, device=k.device) + 1.0
-            q, k = ck.rms_rope(q, k, freqs, qs, ks, epsilon=self.qknorm.qnorm.eps)
+            q_blhd, k_blhd = ck.rms_rope_(q_blhd, k_blhd, freqs_bl1, qs, ks, epsilon=self.qknorm.qnorm.eps)
+            q = q_blhd.transpose(1, 2)
+            k = k_blhd.transpose(1, 2)
+            v = v.view(B, L, self.kvheads, self.headdim).transpose(1, 2)
         else:
+            q = q.view(B, L, self.heads, self.headdim).transpose(1, 2)
+            k = k.view(B, L, self.kvheads, self.headdim).transpose(1, 2)
+            v = v.view(B, L, self.kvheads, self.headdim).transpose(1, 2)
             q, k = self.qknorm(q, k)
             if has_attn1_patch:
                 extra_options = transformer_options.copy()

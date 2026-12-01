@@ -83,7 +83,10 @@ def install() -> bool:
         if self.is_selfattn and rope_emb is not None:
             q_scale, _, q_offload_stream = comfy.ops.cast_bias_weight(self.q_norm, q, offloadable=True)
             k_scale, _, k_offload_stream = comfy.ops.cast_bias_weight(self.k_norm, k, offloadable=True)
-            q, k = ck.rms_rope_split_half(q, k, rope_emb, q_scale, k_scale, self.q_norm.eps)
+            if not comfy.model_management.in_training and q.is_contiguous() and k.is_contiguous():
+                q, k = ck.rms_rope_split_half_(q, k, rope_emb, q_scale, k_scale, self.q_norm.eps)
+            else:
+                q, k = ck.rms_rope_split_half(q, k, rope_emb, q_scale, k_scale, self.q_norm.eps)
             comfy.ops.uncast_bias_weight(self.q_norm, q_scale, None, q_offload_stream)
             comfy.ops.uncast_bias_weight(self.k_norm, k_scale, None, k_offload_stream)
         else:
