@@ -11,6 +11,10 @@ Optimizations applied transparently without modifying ComfyUI source files:
   2. Bit-exact LRU cache for `MOSSImage.rope` frequency tables (~3.2 ms/pass saved).
   3. Single-pass Triton fused `situ` kernel for `TextBlock` and non-quantized BF16/FP16
      MOSS-Image checkpoints (replaces 9 PyTorch elementwise kernels with 1 pass).
+  4. Selective GEMM epilogue residual fusion on `Block.proj["o"]` (`K=3072`, +0.50 ms/blk,
+     +21 ms/pass across 42 blocks). `proj["ffn_down"]` (`K=8192`) intentionally keeps
+     ComfyUI's fast in-place `addcmul_` to avoid INT8 ConvRot split-K epilogue regression,
+     and `rms_rope_split_half` intentionally stays out-of-place (faster than strided in-place).
 """
 
 from collections import OrderedDict
@@ -62,6 +66,7 @@ def install() -> bool:
     orig_situ_eager = comfy.ops.INPUT_ACT_EAGER.get("situ")
     orig_rope = mm_moss.MOSSImage.rope
     orig_te_forward = mm_moss.TextEmbedder.forward
+    orig_block_forward = mm_moss.Block.forward
 
     def fast_situ(hidden, gate):
         if comfy.model_management.in_training or not config.MOSS_USE_TRITON:
@@ -72,6 +77,37 @@ def install() -> bool:
         if comfy.model_management.in_training or not config.MOSS_USE_TRITON:
             return orig_situ_eager(x) if orig_situ_eager is not None else orig_situ(*x.chunk(2, dim=-1))
         return fused_situ_packed(x, use_triton=True)
+
+    def fast_block_forward(self, x, mod, pe, transformer_options={}, ref=None, ref_kv=None, kv_out=None, mask=None):
+        if (
+            not config.MOSS_FUSE_ATTN_RESIDUAL
+            or ref is not None
+            or comfy.model_management.in_training
+            or not x.is_cuda
+            or x.shape[0] != 1
+            or x.dtype not in (torch.float16, torch.bfloat16)
+        ):
+            return orig_block_forward(self, x, mod, pe, transformer_options, ref, ref_kv, kv_out, mask)
+
+        y = mm_moss.modulate(x, self.norm1, mod, 0, None)
+        if self.fused_qkv:
+            q, k, v = self.proj["qkv"](y).chunk(3, dim=-1)
+        else:
+            q, k, v = self.proj["q"](y), self.proj["k"](y), self.proj["v"](y)
+        del y
+        out = mm_moss.attention(q, k, v, self.q_norm, self.k_norm, pe, self.num_heads, self.comfy_attention, transformer_options, ref_kv, kv_out, mask)
+        del q, k, v
+        # Fuse attention output projection + gated residual (K=3072 benefits +0.50ms/blk on RTX 3050)
+        x = comfy.ops.linear_input_act(
+            self.proj["o"], out, None,
+            residual=x,
+            residual_scale=mod[2][0].reshape(-1),
+        )
+        del out
+        y = mm_moss.modulate(x, self.norm2, mod, 3, None)
+        y = self.proj["ffn_up_gate"](y)
+        # Keep ffn_down (K=8192) on in-place addcmul_ (faster than epilogue residual at K=8192)
+        return mm_moss.residual(x, comfy.ops.linear_input_act(self.proj["ffn_down"], y, "situ"), mod, 5, None)
 
     def fast_rope(self, h, w, text_len, device, transformer_options={}, ref_shapes=(), f_offset=0):
         if not config.MOSS_CACHE_ROPE or comfy.model_management.in_training:
@@ -176,12 +212,14 @@ def install() -> bool:
         if "situ" in comfy.ops.INPUT_ACT_EAGER:
             comfy.ops.INPUT_ACT_EAGER["situ"] = fast_situ_eager
 
+    mm_moss.Block.forward = fast_block_forward
     mm_moss.MOSSImage.rope = fast_rope
     mm_moss.TextEmbedder.forward = fast_te_forward
 
     _INSTALLED = True
     logger.info(
-        "[rtx3050_comfy_opt] Installed MOSS-Image patch (te_cache=%s, rope_cache=%s, triton_situ=%s).",
-        config.MOSS_CACHE_TEXT_EMBEDDER, config.MOSS_CACHE_ROPE, config.MOSS_USE_TRITON,
+        "[rtx3050_comfy_opt] Installed MOSS-Image patch (te_cache=%s, rope_cache=%s, triton_situ=%s, fuse_attn_res=%s).",
+        config.MOSS_CACHE_TEXT_EMBEDDER, config.MOSS_CACHE_ROPE,
+        config.MOSS_USE_TRITON, config.MOSS_FUSE_ATTN_RESIDUAL,
     )
     return True

@@ -92,18 +92,18 @@
 2. **In-place `ck.rms_rope_split_half_` (`Attention.compute_qkv`)**:
    - **원인**: 원본 QK-Norm + RoPE가 새 텐서를 매번 할당하고 복사했습니다.
    - **구현 이유**: 추론 시 연속 텐서 Q/K에 대해 `ck.rms_rope_split_half_` in-place 커널을 사용해 할당과 쓰기를 절반으로 줄였습니다(`CombinedLinear` 시에는 split 뷰용 `rms_rope_split_half1_` 분기 지원).
-3. **GEMM 에필로그 잔차 융합 (`comfy.ops.linear_input_act(..., residual=x, residual_scale=gate)`)**:
-   - **원인**: Self-Attn / Cross-Attn 출력과 MLP `layer2` 출력 직후 `x = x + gate * out`을 별도 커널로 수행해 VRAM 읽기/쓰기가 추가 발생했습니다.
-   - **구현 이유**: `B == 1 and T == 1 and residual_dtype == compute_dtype` 조건에서 출력 Linear의 GEMM 에필로그에 잔차 가산을 직접 융합합니다. 조건 미충족(`B > 1` 등) 시 `torch.addcmul`로 안전 폴백합니다.
-4. **Zero-overhead `.view()` / `.transpose()` (`fast_torch_attention_op`)**:
-   - **원인**: 핫 루프 내부의 `einops.rearrange` 호출이 파이썬 파싱·오버헤드를 유발했습니다.
-   - **구현 이유**: 4D 텐서에 대해 순수 `.transpose(1, 2)` + `skip_reshape=True`로 대체하고 `AttentionTensorContainer`로 수명을 즉시 해제해 피크 VRAM을 낮췄습니다.
-5. **선택적 `gelu_tanh` 양자화기 융합 (`RTX3050_OPT_ANIMA_GELU_TANH`, 기본값 `0`)**:
-   - **구현 이유**: `linear_input_act(..., "gelu_tanh")`는 GELU를 INT8 ConvRot 양자화기 안에 녹여 추가 +3% 빠르지만(`28.27s → 27.37s`), `erf` GELU를 `tanh`로 근사(PSNR `37.72 → 33.62 dB`)하므로 **정확도 우선 원칙에 따라 기본값을 `0`(exact GELU)**으로 두고 opt-in으로 제공합니다.
-6. **Cross-Attention `(k, v)` 비트 완전 일치 LRU 캐시 (`RTX3050_OPT_ANIMA_CACHE_KV=1`)**:
-   - **원인**: Anima(28블록) 및 **Anima-2.9B(40블록)**는 매 포워드 패스마다 고정된 텍스트 임베딩 `context`에 대해 `k_proj(context)`, `v_proj(context)`, `k_norm`, `v_norm`을 28~40회 반복 계산했습니다.
-   - **구현 이유**: `not self.is_selfattn` 경로에서 `torch.equal` + `_cross_kv_weight_signature()` 기반 LRU(크기 2: `pos`/`neg` CFG 대응) 캐시를 적용해 `Anima-2.9B` Warm 시간을 **`67.08s → 61.70s` (-5.38초 추가 단축, Baseline 대비 `1.29×`)**로 줄이면서 출력 이미지는 **`PSNR = ∞ dB / MAE = 0.000 / SSIM = 1.000000` (비트 완전 일치)**을 유지했습니다.
-7. **확장성**: 블록 수(`num_blocks`)를 하드코딩하지 않고 `Block.forward`를 패치하므로 28블록 Anima-2B뿐 아니라 **40블록 `Anima-2.9B`에도 자동 적용**됩니다.
+3. **선택적 GEMM 에필로그 잔차 융합 & `K` 차원 분기 법칙**:
+   - **원인**: RTX 3050 INT8 ConvRot GEMM 마이크로벤치마크 결과, **`K <= 4096`** (`self_attn.output_proj` / `cross_attn.output_proj`, `K=2048`)에서는 `linear_input_act(..., residual=x, residual_scale=gate)`가 `+0.47 ms/블록`(`1.114×`) 빠르지만, **`K >= 8192`** (`mlp.layer2`, `K=8192`)에서는 epilogue residual 추가 시 split-K GEMM에서 이탈해 **`-1.96 ms/블록` 역행**합니다.
+   - **구현 이유**:
+     - `MiniTrainDIT._forward` 진입 시 `timesteps` 동일성(`uniform_t`)을 1회 검증해 **`B=1`뿐만 아니라 CFG 배치 `B=2`에서도** `self_attn` / `cross_attn`에 GEMM residual 퓨전을 활성화합니다.
+     - `mlp.layer2` (`K=8192`)에는 `residual=`을 넘기지 않고 `linear_input_act(layer2, h, "gelu_tanh")` + `x_flat.addcmul_(...)` 조합을 사용해 **`+2.35 ms/블록` (`13.27 → 10.93 ms`)** 가속합니다(`RTX3050_OPT_ANIMA_GELU_TANH=0`으로 exact `erf` GELU 전환 가능).
+4. **하이브리드 어텐션 분기 (`RTX3050_OPT_ANIMA_HYBRID_ATTN=1`) & Zero-overhead `.transpose()` (`fast_torch_attention_op`)**:
+   - **원인**: Anima Cross-Attention (`Lq=4096`, `Lk <= 512`)에서 PyTorch FlashAttention-2 SDPA가 `ck_int8`보다 **`1.08~1.33×` 빠르면서** INT8 양자화 오차도 없습니다.
+   - **구현 이유**: `Lk <= 512 and Lk != Lq`인 Cross-Attention은 `attention_pytorch`로 자동 라우팅하고, 대형 Self-Attention(`4096×4096`)만 `ck_int8`를 유지합니다.
+5. **동기화 없는 Cross-Attention `(k, v)` 비트 완전 일치 LRU 캐시 (`RTX3050_OPT_ANIMA_CACHE_KV=1`)**:
+   - **원인**: 블록마다 `torch.equal()`을 호출하면 패스당 28~40회 CUDA 스트림 동기화(`cudaStreamSynchronize`)가 발생해 CPU 커널 룩어헤드와 비동기 `offload_stream`이 끊깁니다.
+   - **구현 이유**: `MiniTrainDIT._forward` 최상단에서 **패스당 딱 1회**만 `torch.equal()`로 `context`를 검증해 정수 ID(`_rtx3050_ctx_id`)를 부여하고, 각 블록은 `k_input is ctx_ref` 확인 후 O(1) 딕셔너리 조회만 수행합니다(스톨 40→1회, `PSNR = ∞ dB`).
+6. **확장성**: 블록 수(`num_blocks`)를 하드코딩하지 않으므로 28블록 Anima-2B(`1.113×`)뿐 아니라 **40블록 `Anima-2.9B`(`1.118×`)에도 자동 적용**됩니다.
 
 ---
 
@@ -126,9 +126,13 @@
    - **구현 이유**: `optimized_attention_masked(..., enable_gqa=True)`를 활성화해 KV 복제를 완전히 제거했습니다(`max_abs_diff = 0.0` 완전 일치).
 4. **Triton `fused_silu_mul_inplace` & `fused_sigmoid_mul_inplace`**:
    - `mlp.gate`/`mlp.up` SwiGLU와 어텐션 게이트 `out * sigmoid(gate)`를 단일 패스 in-place로 융합했습니다.
-5. **GEMM 에필로그 잔차 융합 (`wo`, `mlp.down`)**:
-   - `x.shape[0] == 1`일 때 `linear_input_act(..., residual=x, residual_scale=gate)`로 `x + gate * out`을 INT8 GEMM 에필로그에 융합했습니다.
-6. **기각된 실험 — `CombinedLinear` + 블록 프리페치 (`RTX3050_OPT_COMBINED_LINEAR`, 기본값 `0`)**:
+5. **선택적 GEMM 에필로그 잔차 융합 (`attn.wo`만 적용, `mlp.down`은 `addcmul_`)**:
+   - `attn.wo` (`K=4096`)는 `uniform_t` (CFG `B=2` 포함) 조건에서 `linear_input_act(..., residual=x, residual_scale=pregate)`로 융합해 `+0.38 ms/블록` 가속합니다.
+   - 반면 `mlp.down` (`K=14336`)은 INT8 ConvRot epilogue residual 적용 시 split-K GEMM 이탈로 **`-7.05 ms/블록` (`19.61 → 26.66 ms`) 역행**하므로, in-place `x.addcmul_()`를 유지합니다.
+6. **`txtfusion + txtmlp` (`793.9 MB`) + `pe_embedder` 비트 일치 LRU 캐시 (`RTX3050_OPT_KREA2_CACHE_TEXT=1`, `RTX3050_OPT_KREA2_CACHE_PE=1`)**:
+   - **원인**: `model_base.Krea2`는 `extra_conds`에서 텍스트 어댑터를 사전 계산하지 않아, `timestep`과 무관한 `txtfusion` (`686.9 MB`) + `txtmlp` (`107.0 MB`) = **`793.9 MB`**가 매 패스마다 PCIe로 스트리밍되며 4블록 트랜스포머를 재계산하고 있었습니다.
+   - **구현 이유**: `_krea2_txt_weight_signature()` + `torch.equal` 기반 2-entry LRU(48 MiB 예산)로 `txtfusion+txtmlp` 출력을 정확 캐싱하고, `pe_embedder(pos)`도 `(bs, txtlen, h, w, ref_shapes)` 키로 캐싱했습니다(`Krea2 Raw` `11.890 → 10.436 s/it`, `1.139×`).
+7. **기각된 실험 — `CombinedLinear` + 블록 프리페치 (`RTX3050_OPT_COMBINED_LINEAR`, 기본값 `0`)**:
    - **원인**: 이론상 `wq+wk+wv+gate` 통합과 `mlp.gate+up` 통합은 ConvRot 양자화 횟수를 4회→1회, 2회→1회로 줄여주지만, **4 GB VRAM에서는 블록 2개(각 460 MB)를 동시에 핀 고정 + 406 MB 통합 SwiGLU 출력을 한 번에 점유하면서 VBAR 축출·재폴트 스톨**이 발생했습니다(GPU 점유율 `96.8% → 80.5%`, 전력 `44.6W → 36.1W`, Warm **`76.45s → 102.85s` 역행**).
    - **구현 이유**: 8 GB 이상 VRAM GPU를 위한 실험 토글로만 코드를 보존하고 **기본값을 `False`**로 잠갔습니다.
 
@@ -154,10 +158,12 @@
    - `(h, w, text_len, device, ref_shapes, f_offset, rope_options)` 튜플을 키로 LRU(4개) 캐싱해 매 패스 `3.2 ms`의 삼각함수 계산을 제거했습니다(`max_diff = 0.0`).
 4. **Triton `fused_situ` 패치 (`RTX3050_OPT_TRITON=1`)**:
    - `TextBlock`과 비양자화 BF16/FP16 MOSS 체크포인트의 `situ`를 `fused_situ` / `fused_situ_packed`로 교체해 `6.71×` 가속(BF16 모델 기준 패스당 `-467 ms`).
-5. **기각된 실험 — MOSS `Block` 내부 커널 변경**:
+5. **선택적 `proj["o"]` 잔차 에필로그 융합 (`RTX3050_OPT_MOSS_FUSE_RESIDUAL=1`)**:
+   - `proj["o"]` (`K=3072`) 단독으로 `linear_input_act(..., residual=x, residual_scale=mod[2])`를 적용하면 `malloc_graph` 영역에서도 그래프 깨짐 없이 소폭 가속(`+0.50 ms/블록`, 전체 `4.654 → 4.643 s/it`)됩니다.
+   - 반면 `ffn_down` (`K=8192`)에 잔차 에필로그를 얹으면 split-K GEMM 이탈(`-0.98 ms/블록`)이 발생하므로 `ffn_down`은 ComfyUI의 in-place `addcmul_`를 유지합니다.
+6. **기각된 실험 — 기타 MOSS `Block` 내부 커널 변경**:
    - `ck.int8_linear_rms_modulated` + `shift @ W^T`: `convrot=True` 경로에서 `7.8 ms → 50.0 ms`로 급락해 기각.
-   - `ck.rms_rope_split_half1_` (in-place): 2회 커널 실행 + strided `qkv` 메모리 비연속성으로 `1.04 ms → 1.19 ms`로 소폭 느려져 기각.
-   - `proj["o"]` / `ffn_down` 잔차 에필로그 융합: `MOSSImage._forward`가 `malloc_graph_begin(device)` 영역 안에서 `x.addcmul_` in-place 버퍼 재사용에 의존하는데, `linear_input_act(..., residual=x)`가 새 텐서를 반환해 메모리 컴파일러 재사용을 깨뜨려 `+37 ms` 역행(`1974 ms → 2012 ms`) → 기각.
+   - `ck.rms_rope_split_half1_` (in-place): strided `qkv.chunk(3)` 뷰에 대한 2회 비연속 커널 실행으로 42블록 기준 `43.8 ms → 50.8 ms` (`-7.0 ms`) 느려져 기각.
 
 ---
 
@@ -185,8 +191,8 @@
 3. **하이브리드 어텐션 분기 (`CrossAttention.forward`)**:
    - **원인**: 마이크로벤치마크 결과 SDXL의 Cross-Attention(`Lk=77`)에서는 PyTorch SDPA가 `ck_int8`보다 **`1.89×` 빠르고(`0.091 vs 0.172ms`)**, `32×32` Self-Attention(`L=1024`, 60블록)에서도 SDPA가 **`1.12×` 빠르지만(`0.280 vs 0.313ms`)**, `64×64` Self-Attention(`L=4096`, 10블록)에서는 반대로 `ck_int8`가 **`1.20×` 빠릅니다(`1.752 vs 2.108ms`)**.
    - **구현 이유**: `k.shape[1] <= 256 or q.shape[1] <= 1024`면 PyTorch FlashAttention-2 SDPA로, 그 초과(`64×64+` Self-Attn)는 `ck_int8`로 자동 라우팅해 양쪽의 장점만 취했습니다.
-4. **Cross-Attention (`attn2`) KV LRU 캐시 (`CrossAttention.forward`)**:
-   - 70개 블록의 고정 텍스트 `context`에 대한 `to_k(context)`, `to_v(context)` 140개 GEMM을 `torch.equal` + 가중치/LoRA 서명으로 정확 캐싱합니다(`B=1` 및 `B=2` 배치 CFG 모두 지원).
+4. **동기화 없는 Cross-Attention (`attn2`) KV LRU 캐시 (`UNetModel.forward` + `CrossAttention.forward`)**:
+   - `UNetModel.forward` 최상단에서 **패스당 딱 1회**만 `torch.equal()`로 `context`를 검증해 `_rtx3050_ctx_id`를 부여하고, 70개 블록에서는 `context is ctx_ref` 확인 후 O(1) 딕셔너리 조회로 140개 `to_k`/`to_v` GEMM을 생략합니다(CUDA 동기화 스톨 70→1회, `B=1`/`B=2` CFG 모두 지원, LoRA/가중치 서명 검증 유지).
 5. **`cudnn.benchmark = True` (`RTX3050_OPT_SDXL_CUDNN_BENCH=1`)**:
    - **원인**: PyTorch 기본 cuDNN 휴리스틱(`False`)은 RTX 3050 `sm_86`에서 차선 Conv2d 커널을 선택해 Warm `1.361 s/it`에 머무릅니다.
    - **구현 이유**: `cudnn.benchmark = True`는 해상도당 첫 실행 시 ~25초 탐색 비용이 있지만, 이후 모든 Warm 이미지에서 **`1.361 → 1.247 s/it` (`-4.4~4.9초/장`, `1.14×`)**를 지속적으로 절감합니다. (단발성 해상도 변경 테스트 시 `RTX3050_OPT_SDXL_CUDNN_BENCH=0`으로 끌 수 있음)

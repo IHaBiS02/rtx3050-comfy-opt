@@ -148,7 +148,32 @@
 
 ---
 
-## 6. ComfyUI 확장 인터셉트 가능성 및 아키텍처 결론
+## 6. v2 추가 연산·파이프라인 최적화 (`ComfyUI 0.47.0`, 동일 `--use-ck-attention` A/B)
+
+동일한 실행 인자(`--use-ck-attention`, `fp16_accumulation` 미사용) 조건에서 순수 `rtx3050-comfy-opt` v2 패치만의 가속 폭을 실측했습니다.
+
+### v2 핵심 추가 최적화
+1. **Krea 2 `txtfusion + txtmlp` (`793.9 MB`) + `pe_embedder` 비트 일치 LRU 캐시**: 매 패스 ~800 MB PCIe 스트리밍 및 4블록 텍스트 트랜스포머 재계산 제거.
+2. **INT8 ConvRot GEMM `K` 차원 에필로그 분기 법칙 적용**:
+   - `K <= 4096` (Attention 출력 투영: Anima `2048`, MOSS `3072`, Krea2 `4096`)은 `linear_input_act(..., residual=x, residual_scale=gate)`가 **+7~15% 빠름** → CFG `B=2` (동일 `timestep` 검증)까지 확대 적용.
+   - `K >= 8192` (MLP down/layer2: Anima/MOSS `8192`, Krea2 `14336`)은 epilogue residual 사용 시 split-K GEMM 이탈로 **-10~36% 역행** (`Krea2 mlp.down` `-7.05 ms/블록`) → `addcmul_`로 전환하고 Anima MLP는 `linear_input_act(..., "gelu_tanh")` + `addcmul_`로 분리 (`+2.35 ms/블록`).
+3. **Cross-Attention KV 캐시 GPU→CPU 동기화 스톨 제거**: `_forward` 진입 시 `torch.equal`을 **패스당 1회**만 수행(Anima 40→1회, SDXL 70→1회).
+4. **Anima Cross-Attention 하이브리드 분기**: `Lk <= 512` Cross-Attention을 FlashAttention-2 SDPA로 라우팅 (`1.08~1.33×` 가속 + BF16/FP16 정밀도 상승).
+
+### v2 실측 A/B 결과 (`RTX3050_OPT_ENABLE=0` vs `1`, 동일 `--use-ck-attention`)
+
+| 모델 (해상도 / 설정) | 기준선 (`OPT=0`) | v2 최적화 (`OPT=1`) | 속도 향상 | 실전 1장 예상 단축 |
+|---|---:|---:|---:|---|
+| **Anima 2.9B INT8** (`1024×1024`, CFG 4.0, `er_sde/sgm_uniform`) | `2.655 s/it` | **`2.376 s/it`** (`2.467` exact) | **`1.118×`** (`1.076×`) | 28스텝: `74.3s → 66.5s` (**-7.8초**) |
+| **Anima v1.1 INT8** (`896×1152`, CFG 4.0, `er_sde/simple`) | `1.927 s/it` | **`1.732 s/it`** (`1.784` exact) | **`1.113×`** (`1.080×`) | 30스텝: `57.8s → 52.0s` (**-5.9초**) |
+| **Anima v1.1 BF16** (`896×1152`, CFG 4.0, `er_sde/simple`) | `2.667 s/it` | **`2.545 s/it`** (`2.549` exact) | **`1.048×`** (`1.046×`) | 30스텝: `80.0s → 76.4s` (**-3.7초**) |
+| **Krea 2 Raw INT8** (`1024×1024`, CFG 5.5, `euler/simple`) | `11.890 s/it` | **`10.436 s/it`** | **`1.139×`** | 28스텝: `332.9s → 292.2s` (**-40.7초**) |
+| **MOSS-Image SFT INT8** (`1024×1024`, CFG 2.5, `er_sde/simple`) | `4.878 s/it` | **`4.630 s/it`** | **`1.054×`** | 25스텝: `122.0s → 115.8s` (**-6.2초**) |
+| **SDXL Animagine 4.0** (`1024×1024`, CFG 7.0, `euler_a/normal`) | `1.494 s/it` | **`1.295 s/it`** | **`1.154×`** | 28스텝: `41.8s → 36.3s` (**-5.6초**) |
+
+---
+
+## 7. ComfyUI 확장 인터셉트 가능성 및 아키텍처 결론
 
 **결론: `ComfyUI/` 소스를 단 한 줄도 수정하지 않고, 외부 ComfyUI 확장(`--extra-model-paths-config`)만으로 런타임 연산 인터셉트 및 커널 융합이 완벽하게 가능합니다.**
 

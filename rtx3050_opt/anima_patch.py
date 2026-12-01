@@ -3,11 +3,20 @@
 Optimizations applied transparently without modifying ComfyUI source files:
   1. Fused CUDA `comfy_kitchen.adaln` replacing naive `LayerNorm(x) * (1 + scale) + shift`.
   2. Fused CUDA in-place `rms_rope_split_half_` / `rms_rope_split_half1_`.
-  3. `comfy.ops.CombinedLinear((q_proj, k_proj, v_proj))` + block-level `comfy.model_prefetch`
-     for self-attention (1x ConvRot INT8 quantize instead of 3x).
-  4. Fused GEMM epilogue residual via `comfy.ops.linear_input_act(..., residual=x, residual_scale=gate)`.
-  5. Optional `gelu_tanh` input-activation fusion into INT8 ConvRot quantizer.
-  6. Zero-overhead `.view()`/`.transpose()` replacing `einops.rearrange` in hot loops.
+  3. Sync-free bit-exact Cross-Attention KV LRU cache:
+     - Verifies `context` ONCE at `MiniTrainDIT._forward` entry (1 sync instead of 40 CUDA
+       pipeline stalls per pass), then O(1) integer-key lookup across all 40 blocks.
+  4. Hybrid Attention dispatch:
+     - Routes Cross-Attention (`Lk <= 512`) to PyTorch FlashAttention-2 SDPA (1.08x-1.33x
+       faster than `ck_int8` and higher precision).
+     - Keeps `--use-ck-attention` (`ck_int8`) for large Self-Attention (`Lq = 4096`).
+  5. Selective GEMM epilogue residual fusion:
+     - Fuses `self_attn.output_proj` & `cross_attn.output_proj` (`K=2048`) for BOTH `B=1`
+       and CFG-batched `B>=2` whenever timesteps are uniform (`uniform_t=True`).
+     - Keeps `mlp.layer2` (`K=8192`) out of epilogue residual fusion (avoids split-K
+       regression on INT8 ConvRot), while fusing `gelu_tanh` directly into the ConvRot
+       quantizer (`linear_input_act(..., "gelu_tanh")`) + in-place `addcmul_()`.
+  6. Optional `comfy.ops.CombinedLinear` + block-level `comfy.model_prefetch` (opt-in for >=8GB VRAM).
 """
 
 from collections import OrderedDict
@@ -40,6 +49,31 @@ def _cross_kv_weight_signature(attn_mod) -> tuple:
     return tuple(sig)
 
 
+def _resolve_pass_ctx_id(owner, ctx) -> int:
+    """Identify `ctx` with a single GPU->CPU sync per forward pass (2-entry LRU)."""
+    cache = getattr(owner, "_rtx3050_pass_ctx_cache", None)
+    if cache is None:
+        cache = OrderedDict()
+        owner._rtx3050_pass_ctx_cache = cache
+
+    for cid, c_tensor in list(cache.items()):
+        if (
+            c_tensor.shape == ctx.shape
+            and c_tensor.dtype == ctx.dtype
+            and c_tensor.device == ctx.device
+            and torch.equal(c_tensor, ctx)
+        ):
+            cache.move_to_end(cid)
+            return cid
+
+    cid = getattr(owner, "_rtx3050_pass_ctx_seq", 0) + 1
+    owner._rtx3050_pass_ctx_seq = cid
+    cache[cid] = ctx.detach().clone()
+    while len(cache) > _MAX_CROSS_KV_ENTRIES:
+        cache.popitem(last=False)
+    return cid
+
+
 def install() -> bool:
     global _INSTALLED
     if _INSTALLED:
@@ -52,7 +86,11 @@ def install() -> bool:
     import comfy.quant_ops
     import comfy.ldm.common_dit
     import comfy.ldm.cosmos.predict2 as p2
-    from comfy.ldm.modules.attention import AttentionTensorContainer, optimized_attention
+    from comfy.ldm.modules.attention import (
+        AttentionTensorContainer,
+        attention_pytorch,
+        optimized_attention,
+    )
 
     ck = comfy.quant_ops.ck
     orig_attn_init = p2.Attention.__init__
@@ -69,6 +107,24 @@ def install() -> bool:
             q_B_S_H_D, k_B_S_H_D, v_B_S_H_D = q_B_S_H_D.take(), k_B_S_H_D.take(), v_B_S_H_D.take()
         if q_B_S_H_D.ndim == 4 and k_B_S_H_D.ndim == 4 and v_B_S_H_D.ndim == 4:
             n_heads = q_B_S_H_D.shape[2]
+            lk = k_B_S_H_D.shape[1]
+            use_sdpa = (
+                config.ANIMA_HYBRID_ATTN
+                and lk <= 512
+                and lk != q_B_S_H_D.shape[1]
+                and q_B_S_H_D.dtype in (torch.float16, torch.bfloat16)
+                and "optimized_attention_override" not in transformer_options
+            )
+            if use_sdpa:
+                q_t = q_B_S_H_D.transpose(1, 2)
+                k_t = k_B_S_H_D.transpose(1, 2)
+                v_t = v_B_S_H_D.transpose(1, 2)
+                del q_B_S_H_D, k_B_S_H_D, v_B_S_H_D
+                return attention_pytorch(
+                    q_t, k_t, v_t, n_heads,
+                    skip_reshape=True,
+                    transformer_options=transformer_options,
+                )
             q_B_H_S_D = AttentionTensorContainer(q_B_S_H_D.transpose(1, 2))
             k_B_H_S_D = AttentionTensorContainer(k_B_S_H_D.transpose(1, 2))
             v_B_H_S_D = AttentionTensorContainer(v_B_S_H_D.transpose(1, 2))
@@ -117,10 +173,29 @@ def install() -> bool:
                 self._rtx3050_kv_cache = cache
                 self._rtx3050_kv_wsig = wsig
 
+            # Fast sync-free lookup when context was already verified at _forward entry
+            ctx_id = transformer_options.get("_rtx3050_ctx_id")
+            ctx_ref = transformer_options.get("_rtx3050_ctx_ref")
+            if ctx_id is not None and k_input is ctx_ref:
+                hit = cache.get(ctx_id)
+                if hit is not None:
+                    cache.move_to_end(ctx_id)
+                    return q, hit[1], hit[2]
+                k = self.k_proj(k_input)
+                v = self.v_proj(v_input)
+                k = self.k_norm(k.view(*k.shape[:-1], self.n_heads, self.head_dim))
+                v = self.v_norm(v.view(*v.shape[:-1], self.n_heads, self.head_dim))
+                cache[ctx_id] = (None, k.detach(), v.detach())
+                while len(cache) > _MAX_CROSS_KV_ENTRIES:
+                    cache.popitem(last=False)
+                return q, k, v
+
+            # Fallback exact match when invoked outside fast_dit_forward
             k = v = None
             for idx, (c_ctx, c_k, c_v) in list(cache.items()):
                 if (
-                    c_ctx.shape == k_input.shape
+                    c_ctx is not None
+                    and c_ctx.shape == k_input.shape
                     and c_ctx.dtype == k_input.dtype
                     and c_ctx.device == k_input.device
                     and torch.equal(c_ctx, k_input)
@@ -134,8 +209,8 @@ def install() -> bool:
                 v = self.v_proj(v_input)
                 k = self.k_norm(k.view(*k.shape[:-1], self.n_heads, self.head_dim))
                 v = self.v_norm(v.view(*v.shape[:-1], self.n_heads, self.head_dim))
-                seq = getattr(self, "_rtx3050_kv_seq", 0) + 1
-                self._rtx3050_kv_seq = seq
+                seq = ("fb", getattr(self, "_rtx3050_kv_seq", 0) + 1)
+                self._rtx3050_kv_seq = seq[1]
                 cache[seq] = (k_input.detach().clone(), k.detach(), v.detach())
                 while len(cache) > _MAX_CROSS_KV_ENTRIES:
                     cache.popitem(last=False)
@@ -233,16 +308,17 @@ def install() -> bool:
 
         B, T, H, W, D = x_B_T_H_W_D.shape
         N = H * W
-        can_fuse_res = (
+        uniform_t = (B == 1) or bool(transformer_options.get("_rtx3050_uniform_t", False))
+        can_fuse_attn_res = (
             config.ANIMA_FUSE_RESIDUAL
-            and B == 1
+            and uniform_t
             and T == 1
             and residual_dtype == compute_dtype
         )
 
         x_flat = x_B_T_H_W_D.reshape(B * T, N, D).contiguous()
 
-        # 1. Self-Attention
+        # 1. Self-Attention (output_proj K=2048 benefits from fused epilogue residual)
         norm_x = ck.adaln(
             x_flat,
             scale_sa.reshape(B * T, 1, D).to(residual_dtype),
@@ -252,10 +328,10 @@ def install() -> bool:
         if residual_dtype != compute_dtype:
             norm_x = norm_x.to(compute_dtype)
 
-        if can_fuse_res:
+        if can_fuse_attn_res:
             x_flat = _run_attn_with_residual(
                 self.self_attn, norm_x, None, rope_emb_L_1_1_D, transformer_options,
-                x_flat, gate_sa.view(-1).to(residual_dtype),
+                x_flat, gate_sa[0].reshape(-1).to(residual_dtype),
             )
             del norm_x
         else:
@@ -264,10 +340,10 @@ def install() -> bool:
                 rope_emb=rope_emb_L_1_1_D, transformer_options=transformer_options,
             ).reshape(B * T, N, D)
             del norm_x
-            x_flat = torch.addcmul(x_flat, gate_sa.reshape(B * T, 1, D).to(residual_dtype), res_sa.to(residual_dtype))
+            x_flat = x_flat.addcmul_(res_sa.to(residual_dtype), gate_sa.reshape(B * T, 1, D).to(residual_dtype))
             del res_sa
 
-        # 2. Cross-Attention
+        # 2. Cross-Attention (output_proj K=2048 benefits from fused epilogue residual)
         norm_x = ck.adaln(
             x_flat,
             scale_ca.reshape(B * T, 1, D).to(residual_dtype),
@@ -277,10 +353,10 @@ def install() -> bool:
         if residual_dtype != compute_dtype:
             norm_x = norm_x.to(compute_dtype)
 
-        if can_fuse_res:
+        if can_fuse_attn_res:
             x_flat = _run_attn_with_residual(
                 self.cross_attn, norm_x, crossattn_emb, rope_emb_L_1_1_D, transformer_options,
-                x_flat, gate_ca.view(-1).to(residual_dtype),
+                x_flat, gate_ca[0].reshape(-1).to(residual_dtype),
             )
             del norm_x
         else:
@@ -289,10 +365,11 @@ def install() -> bool:
                 rope_emb=rope_emb_L_1_1_D, transformer_options=transformer_options,
             ).reshape(B * T, N, D)
             del norm_x
-            x_flat = torch.addcmul(x_flat, gate_ca.reshape(B * T, 1, D).to(residual_dtype), res_ca.to(residual_dtype))
+            x_flat = x_flat.addcmul_(res_ca.to(residual_dtype), gate_ca.reshape(B * T, 1, D).to(residual_dtype))
             del res_ca
 
-        # 3. MLP
+        # 3. MLP (layer2 K=8192: avoid epilogue residual which drops out of split-K GEMM;
+        # instead fuse gelu_tanh into ConvRot quantizer and apply in-place addcmul_)
         norm_x = ck.adaln(
             x_flat,
             scale_mlp.reshape(B * T, 1, D).to(residual_dtype),
@@ -309,26 +386,20 @@ def install() -> bool:
                 args = patch(args)
             norm_x = args["x"].reshape(B * T, N, D)
 
-        if can_fuse_res and isinstance(self.mlp, p2.GPT2FeedForward):
+        if isinstance(self.mlp, p2.GPT2FeedForward):
             h = self.mlp.layer1(norm_x)
             del norm_x
-            gate_mlp_1d = gate_mlp.view(-1).to(residual_dtype)
             if config.ANIMA_GELU_TANH_FUSE:
-                x_flat = comfy.ops.linear_input_act(
-                    self.mlp.layer2, h, "gelu_tanh",
-                    residual=x_flat, residual_scale=gate_mlp_1d,
-                )
+                res_mlp = comfy.ops.linear_input_act(self.mlp.layer2, h, "gelu_tanh")
             else:
-                h = F.gelu(h)
-                x_flat = comfy.ops.linear_input_act(
-                    self.mlp.layer2, h, None,
-                    residual=x_flat, residual_scale=gate_mlp_1d,
-                )
+                res_mlp = self.mlp.layer2(F.gelu(h))
             del h
+            x_flat = x_flat.addcmul_(res_mlp.to(residual_dtype), gate_mlp.reshape(B * T, 1, D).to(residual_dtype))
+            del res_mlp
         else:
             res_mlp = self.mlp(norm_x)
             del norm_x
-            x_flat = torch.addcmul(x_flat, gate_mlp.reshape(B * T, 1, D).to(residual_dtype), res_mlp.to(residual_dtype))
+            x_flat = x_flat.addcmul_(res_mlp.to(residual_dtype), gate_mlp.reshape(B * T, 1, D).to(residual_dtype))
             del res_mlp
 
         return x_flat.view(B, T, H, W, D)
@@ -353,10 +424,10 @@ def install() -> bool:
             shift.reshape(B * T, 1, D).to(x_B_T_H_W_D.dtype),
             eps=self.layer_norm.eps,
         ).view(B, T, H, W, D)
-        return self.linear(x_norm)
+        return self.linear(x_norm.to(emb_B_T_D.dtype))
 
     def fast_dit_forward(self, x, timesteps, context, fps=None, padding_mask=None, **kwargs):
-        if not config.USE_COMBINED_LINEAR or comfy.model_management.in_training:
+        if comfy.model_management.in_training or not x.is_cuda:
             return orig_dit_forward(self, x, timesteps, context, fps=fps, padding_mask=padding_mask, **kwargs)
 
         orig_shape = list(x.shape)
@@ -374,14 +445,32 @@ def install() -> bool:
         t_embedding_B_T_D, adaln_lora_B_T_3D = self.t_embedder[1](self.t_embedder[0](timesteps_B_T).to(x_B_T_H_W_D.dtype))
         t_embedding_B_T_D = self.t_embedding_norm(t_embedding_B_T_D)
 
-        transformer_options = kwargs.get("transformer_options", {})
+        transformer_options = kwargs.get("transformer_options", {}).copy()
         patches = transformer_options.get("patches", {})
         if "post_input" in patches:
-            transformer_options = transformer_options.copy()
             transformer_options["model_patch_data"] = {}
             for patch in patches["post_input"]:
                 out = patch({"img": x_B_T_H_W_D, "x": x_B_C_T_H_W, "transformer_options": transformer_options})
                 x_B_T_H_W_D = out["img"]
+
+        # Once-per-pass timestep uniformity check (enables fused residual on CFG B=2)
+        if x_B_T_H_W_D.shape[0] == 1:
+            uniform_t = True
+        else:
+            t_flat = timesteps_B_T.reshape(-1)
+            uniform_t = bool((t_flat == t_flat[0]).all().item())
+        transformer_options["_rtx3050_uniform_t"] = uniform_t
+
+        # Once-per-pass context verification (1 GPU->CPU sync instead of 40)
+        if (
+            config.ANIMA_CACHE_CROSS_KV
+            and crossattn_emb is not None
+            and crossattn_emb.is_cuda
+            and (crossattn_emb.numel() * crossattn_emb.element_size() <= _MAX_CROSS_CTX_BYTES)
+            and "attn2_patch" not in patches
+        ):
+            transformer_options["_rtx3050_ctx_id"] = _resolve_pass_ctx_id(self, crossattn_emb)
+            transformer_options["_rtx3050_ctx_ref"] = crossattn_emb
 
         block_kwargs = {
             "rope_emb_L_1_1_D": rope_emb_L_1_1_D.unsqueeze(1).unsqueeze(0),
@@ -395,17 +484,27 @@ def install() -> bool:
             x_B_T_H_W_D = x_B_T_H_W_D.float()
 
         device = x_B_T_H_W_D.device
-        prefetch_queue = comfy.model_prefetch.make_prefetch_queue(list(self.blocks), device, transformer_options)
-        for block_index, block in enumerate(self.blocks):
-            comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, block, compute_dtype, malloc_scope="block")
-            transformer_options["block_index"] = block_index
-            x_B_T_H_W_D = block(
-                x_B_T_H_W_D,
-                t_embedding_B_T_D,
-                crossattn_emb,
-                **block_kwargs,
-            )
-        comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, None, malloc_scope="block")
+        if config.USE_COMBINED_LINEAR:
+            prefetch_queue = comfy.model_prefetch.make_prefetch_queue(list(self.blocks), device, transformer_options)
+            for block_index, block in enumerate(self.blocks):
+                comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, block, compute_dtype, malloc_scope="block")
+                transformer_options["block_index"] = block_index
+                x_B_T_H_W_D = block(
+                    x_B_T_H_W_D,
+                    t_embedding_B_T_D,
+                    crossattn_emb,
+                    **block_kwargs,
+                )
+            comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, None, malloc_scope="block")
+        else:
+            for block_index, block in enumerate(self.blocks):
+                transformer_options["block_index"] = block_index
+                x_B_T_H_W_D = block(
+                    x_B_T_H_W_D,
+                    t_embedding_B_T_D,
+                    crossattn_emb,
+                    **block_kwargs,
+                )
 
         x_B_T_H_W_O = self.final_layer(x_B_T_H_W_D.to(crossattn_emb.dtype), t_embedding_B_T_D, adaln_lora_B_T_3D=adaln_lora_B_T_3D)
         return self.unpatchify(x_B_T_H_W_O)[:, :, :orig_shape[-3], :orig_shape[-2], :orig_shape[-1]]
@@ -428,7 +527,8 @@ def install() -> bool:
 
     _INSTALLED = True
     logger.info(
-        "[rtx3050_comfy_opt] Installed Anima/Cosmos-Predict2 patch (adaln=True, fuse_residual=%s, gelu_tanh=%s, combined_linear=%s).",
-        config.ANIMA_FUSE_RESIDUAL, config.ANIMA_GELU_TANH_FUSE, config.USE_COMBINED_LINEAR,
+        "[rtx3050_comfy_opt] Installed Anima/Cosmos-Predict2 patch (adaln=True, kv_cache=%s, hybrid_attn=%s, fuse_attn_res=%s, gelu_tanh=%s, combined_linear=%s).",
+        config.ANIMA_CACHE_CROSS_KV, config.ANIMA_HYBRID_ATTN, config.ANIMA_FUSE_RESIDUAL,
+        config.ANIMA_GELU_TANH_FUSE, config.USE_COMBINED_LINEAR,
     )
     return True

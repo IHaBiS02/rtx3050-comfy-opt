@@ -1,19 +1,23 @@
 """Runtime optimization patch for Krea 2 SingleStreamDiT (comfy.ldm.krea2.model).
 
 Optimizations applied transparently without modifying ComfyUI source files:
-  1. Fused CUDA `comfy_kitchen.rms_adaln` replacing FP32-cast RMSNorm + `(1+scale)*norm + shift`.
-  2. Fused CUDA in-place `comfy_kitchen.rms_rope_` / `rms_rope1_` replacing FP32-cast QKNorm + RoPE.
-  3. Native GQA (`enable_gqa=True`) removing `k.repeat_interleave(4)` & `v.repeat_interleave(4)`.
-  4. `comfy.ops.CombinedLinear` + block-level `comfy.model_prefetch`:
-     - Merges `wq + wk + wv + gate` into one INT8 GEMM (1x ConvRot quantize instead of 4x).
-     - Merges `mlp.gate + mlp.up` into one INT8 GEMM and feeds `mlp.down` via
-       `linear_input_act(..., "swiglu", residual=x, residual_scale=postgate)` (fusing
-       SwiGLU + ConvRot quantize + INT8 GEMM + gated residual!).
-     - Overlaps block i+1 PCIe VBAR prefetch with block i compute.
-  5. Custom Triton fused in-place `silu_mul_inplace` (fallback) and strided `sigmoid_mul_inplace`.
-  6. Fused INT8 GEMM epilogue residual via `comfy.ops.linear_input_act(..., residual=x, residual_scale=gate)`.
+  1. Bit-exact LRU cache for `txtfusion + txtmlp` (~794 MB of weights) and `pe_embedder`:
+     - Both depend only on `(context)` / `(resolution, txtlen)`, never on `x` or `timestep`.
+     - Eliminates ~794 MB/pass of PCIe Gen4 x4 weight streaming + 4 Transformer blocks +
+       VBAR eviction of DiT blocks on 4GB VRAM (`max_diff = 0.0`, `PSNR = inf`).
+  2. Fused CUDA `comfy_kitchen.rms_adaln` replacing FP32-cast RMSNorm + `(1+scale)*norm + shift`.
+  3. Fused CUDA in-place `comfy_kitchen.rms_rope_` / `rms_rope1_` replacing FP32-cast QKNorm + RoPE.
+  4. Native GQA (`enable_gqa=True`) removing `k.repeat_interleave(4)` & `v.repeat_interleave(4)`.
+  5. Custom Triton fused in-place `silu_mul_inplace` and strided `sigmoid_mul_inplace`.
+  6. Selective GEMM epilogue residual fusion:
+     - Enabled on `attn.wo` (`K=4096`, +7-15% faster) for both `B=1` and CFG-batched `B>=2`
+       whenever all batch items share the same timestep (`uniform_t=True`).
+     - Disabled on `mlp.down` (`K=14336`), where INT8 ConvRot epilogue fusion drops out of
+       fast split-K GEMM (-7.05 ms/block regression); uses in-place `x.addcmul_()` instead.
+  7. Optional `comfy.ops.CombinedLinear` + block-level `comfy.model_prefetch` (opt-in for >=8GB VRAM).
 """
 
+from collections import OrderedDict
 import logging
 import torch
 from einops import rearrange
@@ -23,6 +27,27 @@ from .triton_kernels import fused_sigmoid_mul_inplace, fused_silu_mul_inplace
 
 logger = logging.getLogger("rtx3050_comfy_opt")
 _INSTALLED = False
+
+_MAX_TXT_ENTRIES = 2
+_MAX_TXT_INPUT_BYTES = 32 * 1024 * 1024
+_MAX_TXT_CACHE_BYTES = 48 * 1024 * 1024
+_MAX_PE_ENTRIES = 4
+
+
+def _krea2_txt_weight_signature(txtfusion, txtmlp) -> tuple:
+    sig = []
+    for root in (txtfusion, txtmlp):
+        for p in root.parameters():
+            ver = 0 if p.is_inference() else p._version
+            sig.append((id(p), ver))
+        for m in root.modules():
+            wf = getattr(m, "weight_function", None)
+            bf = getattr(m, "bias_function", None)
+            if wf:
+                sig.append(("wf", id(m), tuple(id(f) for f in wf)))
+            if bf:
+                sig.append(("bf", id(m), tuple(id(f) for f in bf)))
+    return tuple(sig)
 
 
 def install() -> bool:
@@ -61,6 +86,54 @@ def install() -> bool:
     def krea2_get_dynamic_vram_units(self):
         return list(self.diffusion_model.blocks), []
 
+    def _run_cached_text_encoder(self, context, transformer_options):
+        if (
+            not config.KREA2_CACHE_TEXT
+            or comfy.model_management.in_training
+            or not context.is_cuda
+            or transformer_options.get("patches")
+            or transformer_options.get("patches_replace")
+        ):
+            out = self.txtfusion(context, mask=None, transformer_options=transformer_options)
+            return self.txtmlp(out)
+
+        in_bytes = context.numel() * context.element_size()
+        if in_bytes > _MAX_TXT_INPUT_BYTES:
+            out = self.txtfusion(context, mask=None, transformer_options=transformer_options)
+            return self.txtmlp(out)
+
+        wsig = _krea2_txt_weight_signature(self.txtfusion, self.txtmlp)
+        cache = getattr(self, "_rtx3050_txt_cache", None)
+        cached_wsig = getattr(self, "_rtx3050_txt_wsig", None)
+        if cache is None or cached_wsig != wsig:
+            cache = OrderedDict()
+            self._rtx3050_txt_cache = cache
+            self._rtx3050_txt_wsig = wsig
+
+        for idx, (c_in, c_out, c_bytes) in list(cache.items()):
+            if (
+                c_in.shape == context.shape
+                and c_in.dtype == context.dtype
+                and c_in.device == context.device
+                and torch.equal(c_in, context)
+            ):
+                cache.move_to_end(idx)
+                return c_out
+
+        out = self.txtfusion(context, mask=None, transformer_options=transformer_options)
+        out = self.txtmlp(out)
+
+        entry_bytes = in_bytes + out.numel() * out.element_size()
+        if entry_bytes <= _MAX_TXT_CACHE_BYTES:
+            seq = getattr(self, "_rtx3050_txt_seq", 0) + 1
+            self._rtx3050_txt_seq = seq
+            cache[seq] = (context.detach().clone(), out.detach(), entry_bytes)
+            total_bytes = sum(v[2] for v in cache.values())
+            while len(cache) > _MAX_TXT_ENTRIES or total_bytes > _MAX_TXT_CACHE_BYTES:
+                _, evicted = cache.popitem(last=False)
+                total_bytes -= evicted[2]
+        return out
+
     def _fast_attn_core(self, x, freqs=None, mask=None, transformer_options={}, residual=None, residual_scale=None):
         transformer_patches = transformer_options.get("patches", {})
         has_attn1_patch = "block_index" in transformer_options and "attn1_patch" in transformer_patches
@@ -98,7 +171,6 @@ def install() -> bool:
             qs = comfy.model_management.cast_to(self.qknorm.qnorm.scale, dtype=q.dtype, device=q.device) + 1.0
             ks = comfy.model_management.cast_to(self.qknorm.knorm.scale, dtype=k.dtype, device=k.device) + 1.0
             if is_split:
-                # Split views share qkvg storage; single-tensor in-place rms_rope1_ avoids overlap check & 95MB copy
                 q_blhd = ck.rms_rope1_(q_blhd, freqs_bl1, qs, epsilon=self.qknorm.qnorm.eps)
                 k_blhd = ck.rms_rope1_(k_blhd, freqs_bl1, ks, epsilon=self.qknorm.knorm.eps)
             else:
@@ -176,20 +248,21 @@ def install() -> bool:
 
         dtype = x.dtype
         prescale, preshift, pregate, postscale, postshift, postgate = self.mod(vec)
-        fuse_res = config.KREA2_FUSE_RESIDUAL and (x.shape[0] == 1)
+        uniform_t = (x.shape[0] == 1) or bool(transformer_options.get("_rtx3050_uniform_t", False))
+        fuse_attn_res = config.KREA2_FUSE_RESIDUAL and uniform_t
 
-        # 1. Fused Pre-RMSNorm + AdaLN
+        # 1. Fused Pre-RMSNorm + AdaLN + Attention (wo K=4096 benefits from fused residual)
         ps = prescale.to(dtype)
         pre_ns = comfy.model_management.cast_to(self.prenorm.scale, dtype=dtype, device=x.device)
         eff_prescale = ps + pre_ns + ps * pre_ns
         pre = ck.rms_adaln(x, eff_prescale, preshift.to(dtype), eps=self.prenorm.eps)
 
-        if fuse_res:
+        if fuse_attn_res:
             x = _fast_attn_core(
                 self.attn, pre, freqs=freqs, mask=mask,
                 transformer_options=transformer_options,
                 residual=x,
-                residual_scale=pregate.view(-1).to(dtype),
+                residual_scale=pregate[0].reshape(-1).to(dtype),
             )
             del pre
         else:
@@ -198,10 +271,12 @@ def install() -> bool:
                 transformer_options=transformer_options,
             )
             del pre
-            x = torch.addcmul(x, pregate.to(dtype), attn_out)
+            x = x.addcmul_(attn_out, pregate.to(dtype))
             del attn_out
 
-        # 2. Fused Post-RMSNorm + AdaLN + Combined SwiGLU (or Triton fallback) + fused residual
+        # 2. Fused Post-RMSNorm + AdaLN + SwiGLU MLP
+        # Note: mlp.down has K=14336 where INT8 ConvRot epilogue residual drops out of split-K GEMM
+        # (~7 ms/block slower on RTX 3050). Keep fast in-place addcmul_ after mlp.down.
         pos_s = postscale.to(dtype)
         post_ns = comfy.model_management.cast_to(self.postnorm.scale, dtype=dtype, device=x.device)
         eff_postscale = pos_s + post_ns + pos_s * post_ns
@@ -213,35 +288,20 @@ def install() -> bool:
 
         if gu is not None and gu is not NotImplemented:
             del post
-            if fuse_res:
-                x = comfy.ops.linear_input_act(
-                    self.mlp.down, gu, "swiglu",
-                    residual=x,
-                    residual_scale=postgate.view(-1).to(dtype),
-                )
-            else:
-                mlp_out = comfy.ops.linear_input_act(self.mlp.down, gu, "swiglu")
-                x = torch.addcmul(x, postgate.to(dtype), mlp_out)
-                del mlp_out
+            mlp_out = comfy.ops.linear_input_act(self.mlp.down, gu, "swiglu")
             del gu
+            x = x.addcmul_(mlp_out, postgate.to(dtype))
+            del mlp_out
         else:
             g = self.mlp.gate(post)
             u = self.mlp.up(post)
             del post
             g = fused_silu_mul_inplace(g, u, use_triton=config.KREA2_USE_TRITON)
             del u
-            if fuse_res:
-                x = comfy.ops.linear_input_act(
-                    self.mlp.down, g, None,
-                    residual=x,
-                    residual_scale=postgate.view(-1).to(dtype),
-                )
-                del g
-            else:
-                mlp_out = self.mlp.down(g)
-                del g
-                x = torch.addcmul(x, postgate.to(dtype), mlp_out)
-                del mlp_out
+            mlp_out = self.mlp.down(g)
+            del g
+            x = x.addcmul_(mlp_out, postgate.to(dtype))
+            del mlp_out
 
         return x
 
@@ -257,7 +317,7 @@ def install() -> bool:
         return self.linear(x_norm)
 
     def fast_dit_forward(self, x, timesteps, context, attention_mask=None, ref_latents=None, transformer_options={}, **kwargs):
-        if not config.USE_COMBINED_LINEAR or comfy.model_management.in_training:
+        if comfy.model_management.in_training or not x.is_cuda:
             return orig_dit_forward(
                 self, x, timesteps, context, attention_mask=attention_mask,
                 ref_latents=ref_latents, transformer_options=transformer_options, **kwargs,
@@ -271,10 +331,19 @@ def install() -> bool:
         bs, _, h_orig, w_orig = x.shape
         patch = self.patch
 
+        # Check once per pass whether all batch elements share the same timestep (standard CFG)
+        if bs == 1:
+            uniform_t = True
+        else:
+            t_flat = timesteps.reshape(-1)
+            uniform_t = bool((t_flat == t_flat[0]).all().item())
+        transformer_options["_rtx3050_uniform_t"] = uniform_t
+
         context = self._unpack_context(context)
         img, imgpos, h_, w_ = self.process_img(x)
         img_tokens = img.shape[1]
         timestep_zero_index = None
+        ref_shapes = []
         ref_method = kwargs.get("ref_latents_method", self.default_ref_method)
         if ref_method is not None and ref_latents is not None and len(ref_latents) > 0:
             ref_tokens, ref_pos, ref_num_tokens = [], [], []
@@ -283,10 +352,11 @@ def install() -> bool:
                     rb, rc, rt, rh5, rw5 = ref.shape
                     ref = ref.reshape(rb * rt, rc, rh5, rw5)
                 ref = comfy.utils.repeat_to_batch_size(ref, bs)
-                kontext, kontext_ids, _, _ = self.process_img(ref, index=index)
+                kontext, kontext_ids, rh_, rw_ = self.process_img(ref, index=index)
                 ref_tokens.append(kontext)
                 ref_pos.append(kontext_ids)
                 ref_num_tokens.append(kontext.shape[1])
+                ref_shapes.append((int(rh_), int(rw_)))
             img = torch.cat([img] + ref_tokens, dim=1)
             imgpos = torch.cat([imgpos] + ref_pos, dim=1)
             del ref_tokens, ref_pos
@@ -301,40 +371,69 @@ def install() -> bool:
             t0 = self.tmlp(timestep_embedding(torch.zeros_like(timesteps), self.tdim).unsqueeze(1).to(img.dtype))
             tvec = torch.cat((tvec, self.tproj(t0)), dim=0)
 
-        context = self.txtfusion(context, mask=None, transformer_options=transformer_options)
-        context = self.txtmlp(context)
+        context = _run_cached_text_encoder(self, context, transformer_options)
 
         txtlen = context.shape[1]
         device = context.device
-        txtpos = torch.zeros(bs, txtlen, 3, device=device, dtype=torch.float32)
 
         patches = transformer_options.get("patches", {})
-        if "post_input" in patches:
+        has_post_input = "post_input" in patches
+        if has_post_input:
+            txtpos = torch.zeros(bs, txtlen, 3, device=device, dtype=torch.float32)
             for p in patches["post_input"]:
                 out = p({"img": img, "txt": context, "img_ids": imgpos, "txt_ids": txtpos, "transformer_options": transformer_options})
                 img, context = out["img"], out["txt"]
                 imgpos, txtpos = out["img_ids"], out["txt_ids"]
+            pos = torch.cat((txtpos, imgpos), dim=1)
+            del txtpos, imgpos
+            freqs = self.pe_embedder(pos)
+            del pos
+        elif config.KREA2_CACHE_PE:
+            pe_key = (int(bs), int(txtlen), int(h_), int(w_), tuple(ref_shapes), str(device))
+            pe_cache = getattr(self, "_rtx3050_pe_cache", None)
+            if pe_cache is None:
+                pe_cache = OrderedDict()
+                self._rtx3050_pe_cache = pe_cache
+            freqs = pe_cache.get(pe_key)
+            if freqs is not None:
+                pe_cache.move_to_end(pe_key)
+                del imgpos
+            else:
+                txtpos = torch.zeros(bs, txtlen, 3, device=device, dtype=torch.float32)
+                pos = torch.cat((txtpos, imgpos), dim=1)
+                del txtpos, imgpos
+                freqs = self.pe_embedder(pos)
+                del pos
+                pe_cache[pe_key] = freqs
+                while len(pe_cache) > _MAX_PE_ENTRIES:
+                    pe_cache.popitem(last=False)
+        else:
+            txtpos = torch.zeros(bs, txtlen, 3, device=device, dtype=torch.float32)
+            pos = torch.cat((txtpos, imgpos), dim=1)
+            del txtpos, imgpos
+            freqs = self.pe_embedder(pos)
+            del pos
 
         combined = torch.cat((context, img), dim=1)
         del context, img
         if timestep_zero_index is not None:
             timestep_zero_index += txtlen
 
-        pos = torch.cat((txtpos, imgpos), dim=1)
-        del txtpos, imgpos
-        freqs = self.pe_embedder(pos)
-        del pos
-
         transformer_options["total_blocks"] = len(self.blocks)
         transformer_options["block_type"] = "single"
         transformer_options["img_slice"] = [txtlen, combined.shape[1]]
 
-        prefetch_queue = comfy.model_prefetch.make_prefetch_queue(list(self.blocks), device, transformer_options)
-        for i, block in enumerate(self.blocks):
-            comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, block, combined.dtype, malloc_scope="block")
-            transformer_options["block_index"] = i
-            combined = block(combined, tvec, freqs, None, timestep_zero_index=timestep_zero_index, transformer_options=transformer_options)
-        comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, None, malloc_scope="block")
+        if config.USE_COMBINED_LINEAR:
+            prefetch_queue = comfy.model_prefetch.make_prefetch_queue(list(self.blocks), device, transformer_options)
+            for i, block in enumerate(self.blocks):
+                comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, block, combined.dtype, malloc_scope="block")
+                transformer_options["block_index"] = i
+                combined = block(combined, tvec, freqs, None, timestep_zero_index=timestep_zero_index, transformer_options=transformer_options)
+            comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, None, malloc_scope="block")
+        else:
+            for i, block in enumerate(self.blocks):
+                transformer_options["block_index"] = i
+                combined = block(combined, tvec, freqs, None, timestep_zero_index=timestep_zero_index, transformer_options=transformer_options)
 
         final = self.last(combined, t)
         del combined
@@ -357,7 +456,8 @@ def install() -> bool:
 
     _INSTALLED = True
     logger.info(
-        "[rtx3050_comfy_opt] Installed Krea2 patch (rms_adaln=True, rms_rope=True, native_gqa=%s, triton=%s, fuse_residual=%s, combined_linear=%s).",
-        config.KREA2_NATIVE_GQA, config.KREA2_USE_TRITON, config.KREA2_FUSE_RESIDUAL, config.USE_COMBINED_LINEAR,
+        "[rtx3050_comfy_opt] Installed Krea2 patch (txt_cache=%s, pe_cache=%s, rms_adaln=True, rms_rope=True, native_gqa=%s, triton=%s, fuse_attn_res=%s, combined_linear=%s).",
+        config.KREA2_CACHE_TEXT, config.KREA2_CACHE_PE, config.KREA2_NATIVE_GQA,
+        config.KREA2_USE_TRITON, config.KREA2_FUSE_RESIDUAL, config.USE_COMBINED_LINEAR,
     )
     return True
