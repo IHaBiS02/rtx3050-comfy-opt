@@ -17,11 +17,13 @@ TextEmbedder/txtfusion caches, RoPE/PE caches):
 
 from collections import OrderedDict
 import logging
+import threading
 import torch
 import torch.nn as nn
 
 logger = logging.getLogger("rtx3050_comfy_opt")
 _HOOKS_INSTALLED = False
+CACHE_LOCK = threading.RLock()
 
 _CACHE_ATTRS = (
     "_rtx3050_pass_ctx_cache",
@@ -71,14 +73,15 @@ def clear_model_caches(root_module) -> int:
     if root_module is None:
         return 0
     cleared = 0
-    for m in root_module.modules():
-        for attr in _CACHE_ATTRS:
-            if hasattr(m, attr):
-                val = getattr(m, attr)
-                if isinstance(val, dict):
-                    val.clear()
-                delattr(m, attr)
-                cleared += 1
+    with CACHE_LOCK:
+        for m in root_module.modules():
+            for attr in _CACHE_ATTRS:
+                if hasattr(m, attr):
+                    val = getattr(m, attr)
+                    if isinstance(val, dict):
+                        val.clear()
+                    delattr(m, attr)
+                    cleared += 1
     return cleared
 
 
@@ -147,27 +150,29 @@ def resolve_pass_ctx_id(owner, ctx: torch.Tensor, max_entries: int = 2) -> int |
     """
     if not _HOOKS_INSTALLED:
         return None
-    cache = getattr(owner, "_rtx3050_pass_ctx_cache", None)
-    if cache is None:
-        cache = OrderedDict()
-        owner._rtx3050_pass_ctx_cache = cache
+    with CACHE_LOCK:
+        cache = getattr(owner, "_rtx3050_pass_ctx_cache", None)
+        if cache is None:
+            cache = OrderedDict()
+            owner._rtx3050_pass_ctx_cache = cache
 
-    for cid, c_tensor in reversed(list(cache.items())):
-        if (
-            c_tensor.shape == ctx.shape
-            and c_tensor.dtype == ctx.dtype
-            and c_tensor.device == ctx.device
-            and torch.equal(c_tensor, ctx)
-        ):
-            cache.move_to_end(cid)
-            return cid
+        for cid, c_tensor in reversed(list(cache.items())):
+            if (
+                c_tensor.shape == ctx.shape
+                and c_tensor.dtype == ctx.dtype
+                and c_tensor.device == ctx.device
+                and torch.equal(c_tensor, ctx)
+            ):
+                if cid in cache:
+                    cache.move_to_end(cid)
+                return cid
 
-    cid = getattr(owner, "_rtx3050_pass_ctx_seq", 0) + 1
-    owner._rtx3050_pass_ctx_seq = cid
-    cache[cid] = ctx.detach().clone()
-    while len(cache) > max_entries:
-        cache.popitem(last=False)
-    return cid
+        cid = getattr(owner, "_rtx3050_pass_ctx_seq", 0) + 1
+        owner._rtx3050_pass_ctx_seq = cid
+        cache[cid] = ctx.detach().clone()
+        while len(cache) > max_entries:
+            cache.popitem(last=False)
+        return cid
 
 
 def _get_dm(patcher):

@@ -29,6 +29,7 @@ import torch
 
 from . import config
 from .cache_utils import (
+    CACHE_LOCK,
     build_weight_signature,
     has_custom_forward,
     is_patcher_hooks_installed,
@@ -178,12 +179,13 @@ def install() -> bool:
             patch_uuid = transformer_options.get("_rtx3050_patch_uuid")
             wsig = build_weight_signature((self.to_k, self.to_v), patch_uuid)
             if wsig is not None:
-                cache = getattr(self, "_rtx3050_kv_cache", None)
-                cached_wsig = getattr(self, "_rtx3050_kv_wsig", None)
-                if cache is None or cached_wsig != wsig:
-                    cache = OrderedDict()
-                    self._rtx3050_kv_cache = cache
-                    self._rtx3050_kv_wsig = wsig
+                with CACHE_LOCK:
+                    cache = getattr(self, "_rtx3050_kv_cache", None)
+                    cached_wsig = getattr(self, "_rtx3050_kv_wsig", None)
+                    if cache is None or cached_wsig != wsig:
+                        cache = OrderedDict()
+                        self._rtx3050_kv_cache = cache
+                        self._rtx3050_kv_wsig = wsig
 
                 # Per-block share of 128 MiB model-level KV budget using actual CrossAttention count
                 n_ca = max(1, int(transformer_options.get("_rtx3050_num_ca", 70)))
@@ -192,22 +194,28 @@ def install() -> bool:
                 ctx_id = transformer_options.get("_rtx3050_ctx_id")
                 ctx_ref = transformer_options.get("_rtx3050_ctx_ref")
                 if ctx_id is not None and context is ctx_ref:
-                    hit = cache.get(ctx_id)
+                    with CACHE_LOCK:
+                        hit = cache.get(ctx_id)
+                        if hit is not None:
+                            cache.move_to_end(ctx_id)
                     if hit is not None:
-                        cache.move_to_end(ctx_id)
                         k, v = hit[1], hit[2]
                     else:
                         k = self.to_k(context)
                         v = self.to_v(context)
                         ebytes = k.numel() * k.element_size() + v.numel() * v.element_size()
                         if ebytes <= per_block_budget:
-                            cache[ctx_id] = (None, k.detach(), v.detach(), ebytes)
-                            total = sum(entry[3] for entry in cache.values())
-                            while len(cache) > _MAX_KV_ENTRIES or total > per_block_budget:
-                                _, evicted = cache.popitem(last=False)
-                                total -= evicted[3]
+                            with CACHE_LOCK:
+                                if getattr(self, "_rtx3050_kv_wsig", None) == wsig and getattr(self, "_rtx3050_kv_cache", None) is cache:
+                                    cache[ctx_id] = (None, k.detach(), v.detach(), ebytes)
+                                    total = sum(entry[3] for entry in cache.values())
+                                    while len(cache) > _MAX_KV_ENTRIES or total > per_block_budget:
+                                        _, evicted = cache.popitem(last=False)
+                                        total -= evicted[3]
                 else:
-                    for idx, entry in reversed(list(cache.items())):
+                    with CACHE_LOCK:
+                        snapshot = list(reversed(list(cache.items())))
+                    for idx, entry in snapshot:
                         c_ctx = entry[0]
                         if (
                             c_ctx is not None
@@ -216,7 +224,9 @@ def install() -> bool:
                             and c_ctx.device == context.device
                             and torch.equal(c_ctx, context)
                         ):
-                            cache.move_to_end(idx)
+                            with CACHE_LOCK:
+                                if idx in cache:
+                                    cache.move_to_end(idx)
                             k, v = entry[1], entry[2]
                             break
 
@@ -229,13 +239,15 @@ def install() -> bool:
                             + v.numel() * v.element_size()
                         )
                         if ebytes <= per_block_budget:
-                            seq = ("fb", getattr(self, "_rtx3050_kv_seq", 0) + 1)
-                            self._rtx3050_kv_seq = seq[1]
-                            cache[seq] = (context.detach().clone(), k.detach(), v.detach(), ebytes)
-                            total = sum(entry[3] for entry in cache.values())
-                            while len(cache) > _MAX_KV_ENTRIES or total > per_block_budget:
-                                _, evicted = cache.popitem(last=False)
-                                total -= evicted[3]
+                            with CACHE_LOCK:
+                                if getattr(self, "_rtx3050_kv_wsig", None) == wsig and getattr(self, "_rtx3050_kv_cache", None) is cache:
+                                    seq = ("fb", getattr(self, "_rtx3050_kv_seq", 0) + 1)
+                                    self._rtx3050_kv_seq = seq[1]
+                                    cache[seq] = (context.detach().clone(), k.detach(), v.detach(), ebytes)
+                                    total = sum(entry[3] for entry in cache.values())
+                                    while len(cache) > _MAX_KV_ENTRIES or total > per_block_budget:
+                                        _, evicted = cache.popitem(last=False)
+                                        total -= evicted[3]
 
         if k is None:
             ctx_in = x if context is None else context

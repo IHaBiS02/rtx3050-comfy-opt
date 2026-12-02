@@ -19,7 +19,7 @@ import logging
 import torch
 
 from . import config
-from .cache_utils import build_weight_signature, has_custom_forward, is_patcher_hooks_installed
+from .cache_utils import CACHE_LOCK, build_weight_signature, has_custom_forward, is_patcher_hooks_installed
 from .triton_kernels import fused_situ, fused_situ_packed
 
 logger = logging.getLogger("rtx3050_comfy_opt")
@@ -66,6 +66,7 @@ def install() -> bool:
         uniform_mod = (x.shape[0] == 1) or (
             bool(transformer_options.get("_rtx3050_uniform_t", False))
             and not transformer_options.get("patches_replace")
+            and not getattr(self, "_forward_pre_hooks", None)
         )
         if (
             not config.MOSS_FUSE_ATTN_RESIDUAL
@@ -123,24 +124,30 @@ def install() -> bool:
             float(ro.get("shift_y", 0.0)),
             float(ro.get("shift_x", 0.0)),
         )
-        cache = getattr(self, "_rtx3050_rope_cache", None)
-        if cache is None:
-            cache = OrderedDict()
-            self._rtx3050_rope_cache = cache
-
-        hit = cache.get(key)
+        with CACHE_LOCK:
+            cache = getattr(self, "_rtx3050_rope_cache", None)
+            if cache is None:
+                cache = OrderedDict()
+                self._rtx3050_rope_cache = cache
+            hit = cache.get(key)
+            if hit is not None:
+                cache.move_to_end(key)
         if hit is not None:
-            cache.move_to_end(key)
             return hit[0]
 
         res = orig_rope(self, h, w, text_len, device, transformer_options, ref_shapes, f_offset)
         r_bytes = res.numel() * res.element_size()
         if r_bytes <= _MAX_ROPE_CACHE_BYTES:
-            cache[key] = (res, r_bytes)
-            total_bytes = sum(v[1] for v in cache.values())
-            while len(cache) > _MAX_ROPE_ENTRIES or total_bytes > _MAX_ROPE_CACHE_BYTES:
-                _, evicted = cache.popitem(last=False)
-                total_bytes -= evicted[1]
+            with CACHE_LOCK:
+                cache = getattr(self, "_rtx3050_rope_cache", None)
+                if cache is None:
+                    cache = OrderedDict()
+                    self._rtx3050_rope_cache = cache
+                cache[key] = (res, r_bytes)
+                total_bytes = sum(v[1] for v in cache.values())
+                while len(cache) > _MAX_ROPE_ENTRIES or total_bytes > _MAX_ROPE_CACHE_BYTES:
+                    _, evicted = cache.popitem(last=False)
+                    total_bytes -= evicted[1]
         return res
 
     def fast_te_forward(self, x, pe, transformer_options={}, mask=None):
@@ -164,15 +171,17 @@ def install() -> bool:
         if wsig is None:
             return orig_te_forward(self, x, pe, transformer_options, mask)
 
-        cache = getattr(self, "_rtx3050_te_cache", None)
-        cached_wsig = getattr(self, "_rtx3050_te_wsig", None)
-        if cache is None or cached_wsig != wsig:
-            cache = OrderedDict()
-            self._rtx3050_te_cache = cache
-            self._rtx3050_te_wsig = wsig
+        with CACHE_LOCK:
+            cache = getattr(self, "_rtx3050_te_cache", None)
+            cached_wsig = getattr(self, "_rtx3050_te_wsig", None)
+            if cache is None or cached_wsig != wsig:
+                cache = OrderedDict()
+                self._rtx3050_te_cache = cache
+                self._rtx3050_te_wsig = wsig
+            snapshot = list(reversed(list(cache.items())))
 
         # Reverse-LRU exact match lookup (most-recent entry checked first)
-        for idx, (c_x, c_pe, c_mask, c_out, c_bytes) in reversed(list(cache.items())):
+        for idx, (c_x, c_pe, c_mask, c_out, c_bytes) in snapshot:
             if (
                 c_x.shape == x.shape
                 and c_x.dtype == x.dtype
@@ -188,7 +197,9 @@ def install() -> bool:
                 and torch.equal(c_x, x)
                 and torch.equal(c_pe, pe)
             ):
-                cache.move_to_end(idx)
+                with CACHE_LOCK:
+                    if idx in cache:
+                        cache.move_to_end(idx)
                 return c_out
 
         out = orig_te_forward(self, x, pe, transformer_options, mask)
@@ -200,19 +211,22 @@ def install() -> bool:
             + (0 if mask is None else mask.numel() * mask.element_size())
         )
         if entry_bytes <= _MAX_TE_CACHE_BYTES:
-            next_id = getattr(self, "_rtx3050_te_seq", 0) + 1
-            self._rtx3050_te_seq = next_id
-            cache[next_id] = (
+            entry = (
                 x.detach().clone(),
                 pe.detach().clone(),
                 None if mask is None else mask.detach().clone(),
                 out.detach(),
                 entry_bytes,
             )
-            total_bytes = sum(v[4] for v in cache.values())
-            while len(cache) > _MAX_TE_ENTRIES or total_bytes > _MAX_TE_CACHE_BYTES:
-                _, evicted = cache.popitem(last=False)
-                total_bytes -= evicted[4]
+            with CACHE_LOCK:
+                if getattr(self, "_rtx3050_te_wsig", None) == wsig and getattr(self, "_rtx3050_te_cache", None) is cache:
+                    next_id = getattr(self, "_rtx3050_te_seq", 0) + 1
+                    self._rtx3050_te_seq = next_id
+                    cache[next_id] = entry
+                    total_bytes = sum(v[4] for v in cache.values())
+                    while len(cache) > _MAX_TE_ENTRIES or total_bytes > _MAX_TE_CACHE_BYTES:
+                        _, evicted = cache.popitem(last=False)
+                        total_bytes -= evicted[4]
 
         return out
 

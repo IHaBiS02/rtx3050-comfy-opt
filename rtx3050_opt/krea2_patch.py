@@ -23,7 +23,7 @@ import torch
 from einops import rearrange
 
 from . import config
-from .cache_utils import build_weight_signature, has_custom_forward, is_patcher_hooks_installed
+from .cache_utils import CACHE_LOCK, build_weight_signature, has_custom_forward, is_patcher_hooks_installed
 from .triton_kernels import fused_sigmoid_mul_inplace, fused_silu_mul_inplace
 
 logger = logging.getLogger("rtx3050_comfy_opt")
@@ -116,19 +116,21 @@ def install() -> bool:
             out = self.txtfusion(context, mask=None, transformer_options=transformer_options)
             return self.txtmlp(out)
 
-        cache = getattr(self, "_rtx3050_txt_cache", None)
-        cached_wsig = getattr(self, "_rtx3050_txt_wsig", None)
-        if cache is None or cached_wsig != wsig:
-            cache = OrderedDict()
-            self._rtx3050_txt_cache = cache
-            self._rtx3050_txt_wsig = wsig
+        with CACHE_LOCK:
+            cache = getattr(self, "_rtx3050_txt_cache", None)
+            cached_wsig = getattr(self, "_rtx3050_txt_wsig", None)
+            if cache is None or cached_wsig != wsig:
+                cache = OrderedDict()
+                self._rtx3050_txt_cache = cache
+                self._rtx3050_txt_wsig = wsig
+            snapshot = list(reversed(list(cache.items())))
 
         # Reverse-LRU: check most-recently-used entry first.
         # Large inputs (>8 MiB, e.g. L=512 CFG 30-60 MiB) mirror their exact comparison key in CPU RAM
         # so both cond+uncond outputs (~4 MiB each) fit in ~8 MiB GPU VRAM with zero cache thrashing!
         ctx_dev_str = str(context.device)
         ctx_cpu = None
-        for idx, (c_in, c_out, c_gpu_bytes, c_dev_str) in reversed(list(cache.items())):
+        for idx, (c_in, c_out, c_gpu_bytes, c_dev_str) in snapshot:
             if c_in.shape == context.shape and c_in.dtype == context.dtype and c_dev_str == ctx_dev_str:
                 if c_in.is_cuda:
                     matched = torch.equal(c_in, context)
@@ -137,7 +139,9 @@ def install() -> bool:
                         ctx_cpu = context.detach().to("cpu")
                     matched = torch.equal(c_in, ctx_cpu)
                 if matched:
-                    cache.move_to_end(idx)
+                    with CACHE_LOCK:
+                        if idx in cache:
+                            cache.move_to_end(idx)
                     return c_out
 
         out = self.txtfusion(context, mask=None, transformer_options=transformer_options)
@@ -147,17 +151,19 @@ def install() -> bool:
         use_cpu_key = in_bytes > _TXT_GPU_KEY_LIMIT_BYTES
         gpu_bytes = out_bytes if use_cpu_key else (in_bytes + out_bytes)
         if gpu_bytes <= _MAX_TXT_CACHE_BYTES:
-            seq = getattr(self, "_rtx3050_txt_seq", 0) + 1
-            self._rtx3050_txt_seq = seq
             if use_cpu_key:
                 key_tensor = ctx_cpu if ctx_cpu is not None else context.detach().to("cpu")
             else:
                 key_tensor = context.detach().clone()
-            cache[seq] = (key_tensor, out.detach(), gpu_bytes, ctx_dev_str)
-            total_bytes = sum(v[2] for v in cache.values())
-            while len(cache) > _MAX_TXT_ENTRIES or total_bytes > _MAX_TXT_CACHE_BYTES:
-                _, evicted = cache.popitem(last=False)
-                total_bytes -= evicted[2]
+            with CACHE_LOCK:
+                if getattr(self, "_rtx3050_txt_wsig", None) == wsig and getattr(self, "_rtx3050_txt_cache", None) is cache:
+                    seq = getattr(self, "_rtx3050_txt_seq", 0) + 1
+                    self._rtx3050_txt_seq = seq
+                    cache[seq] = (key_tensor, out.detach(), gpu_bytes, ctx_dev_str)
+                    total_bytes = sum(v[2] for v in cache.values())
+                    while len(cache) > _MAX_TXT_ENTRIES or total_bytes > _MAX_TXT_CACHE_BYTES:
+                        _, evicted = cache.popitem(last=False)
+                        total_bytes -= evicted[2]
         return out
 
     def _fast_attn_core(
@@ -189,7 +195,15 @@ def install() -> bool:
         if (
             not has_attn1_patch
             and not torch.is_grad_enabled()
-            and (_attn_clean or (type(self.qknorm) is km.QKNorm and not has_custom_forward(self.qknorm)))
+            and (
+                _attn_clean
+                or (
+                    type(self.qknorm) is km.QKNorm
+                    and type(self.qknorm.qnorm) is km.RMSNorm
+                    and type(self.qknorm.knorm) is km.RMSNorm
+                    and not has_custom_forward(self.qknorm)
+                )
+            )
             and freqs is not None
             and q.is_cuda
             and q.dtype in (torch.float16, torch.bfloat16)
@@ -307,11 +321,17 @@ def install() -> bool:
 
         dtype = x.dtype
         prescale, preshift, pregate, postscale, postshift, postgate = self.mod(vec)
-        mod_clean = (type(self.mod) is km.DoubleSharedModulation) and not has_custom_forward(self.mod)
+        mod_clean = (
+            type(self.mod) is km.DoubleSharedModulation
+            and not has_custom_forward(self.mod)
+            and not getattr(self, "_forward_pre_hooks", None)
+        )
         uniform_t = (x.shape[0] == 1) or (mod_clean and bool(transformer_options.get("_rtx3050_uniform_t", False)))
         attn_unwrapped = (
             type(self.attn) is km.Attention
             and type(self.attn.qknorm) is km.QKNorm
+            and type(self.attn.qknorm.qnorm) is km.RMSNorm
+            and type(self.attn.qknorm.knorm) is km.RMSNorm
             and not has_custom_forward(self.attn)
         )
         fuse_attn_res = config.KREA2_FUSE_RESIDUAL and uniform_t and attn_unwrapped
@@ -508,13 +528,15 @@ def install() -> bool:
                 tuple(pe_axes) if pe_axes is not None else None,
                 int(bs), int(txtlen), int(h_), int(w_), tuple(ref_shapes), str(device),
             )
-            pe_cache = getattr(self, "_rtx3050_pe_cache", None)
-            if pe_cache is None:
-                pe_cache = OrderedDict()
-                self._rtx3050_pe_cache = pe_cache
-            hit = pe_cache.get(pe_key)
+            with CACHE_LOCK:
+                pe_cache = getattr(self, "_rtx3050_pe_cache", None)
+                if pe_cache is None:
+                    pe_cache = OrderedDict()
+                    self._rtx3050_pe_cache = pe_cache
+                hit = pe_cache.get(pe_key)
+                if hit is not None:
+                    pe_cache.move_to_end(pe_key)
             if hit is not None:
-                pe_cache.move_to_end(pe_key)
                 freqs = hit[0]
             else:
                 imgpos = _make_imgpos()
@@ -525,11 +547,16 @@ def install() -> bool:
                 del pos
                 f_bytes = freqs.numel() * freqs.element_size()
                 if f_bytes <= _MAX_PE_CACHE_BYTES:
-                    pe_cache[pe_key] = (freqs, f_bytes)
-                    total_bytes = sum(v[1] for v in pe_cache.values())
-                    while len(pe_cache) > _MAX_PE_ENTRIES or total_bytes > _MAX_PE_CACHE_BYTES:
-                        _, evicted = pe_cache.popitem(last=False)
-                        total_bytes -= evicted[1]
+                    with CACHE_LOCK:
+                        pe_cache = getattr(self, "_rtx3050_pe_cache", None)
+                        if pe_cache is None:
+                            pe_cache = OrderedDict()
+                            self._rtx3050_pe_cache = pe_cache
+                        pe_cache[pe_key] = (freqs, f_bytes)
+                        total_bytes = sum(v[1] for v in pe_cache.values())
+                        while len(pe_cache) > _MAX_PE_ENTRIES or total_bytes > _MAX_PE_CACHE_BYTES:
+                            _, evicted = pe_cache.popitem(last=False)
+                            total_bytes -= evicted[1]
         else:
             imgpos = _make_imgpos()
             txtpos = torch.zeros(bs, txtlen, 3, device=device, dtype=torch.float32)

@@ -29,6 +29,7 @@ import torch.nn.functional as F
 
 from . import config
 from .cache_utils import (
+    CACHE_LOCK,
     build_weight_signature,
     has_custom_forward as _has_custom_forward,
     is_patcher_hooks_installed,
@@ -150,12 +151,13 @@ def install() -> bool:
                 q = self.q_proj(q_input)
                 q = self.q_norm(q.view(*q.shape[:-1], self.n_heads, self.head_dim))
 
-                cache = getattr(self, "_rtx3050_kv_cache", None)
-                cached_wsig = getattr(self, "_rtx3050_kv_wsig", None)
-                if cache is None or cached_wsig != wsig:
-                    cache = OrderedDict()
-                    self._rtx3050_kv_cache = cache
-                    self._rtx3050_kv_wsig = wsig
+                with CACHE_LOCK:
+                    cache = getattr(self, "_rtx3050_kv_cache", None)
+                    cached_wsig = getattr(self, "_rtx3050_kv_wsig", None)
+                    if cache is None or cached_wsig != wsig:
+                        cache = OrderedDict()
+                        self._rtx3050_kv_cache = cache
+                        self._rtx3050_kv_wsig = wsig
 
                 # Enforce per-block share of model-level 384 MiB KV cache budget
                 n_blocks = max(1, int(transformer_options.get("_rtx3050_num_blocks", 40)))
@@ -165,9 +167,11 @@ def install() -> bool:
                 ctx_id = transformer_options.get("_rtx3050_ctx_id")
                 ctx_ref = transformer_options.get("_rtx3050_ctx_ref")
                 if ctx_id is not None and k_input is ctx_ref:
-                    hit = cache.get(ctx_id)
+                    with CACHE_LOCK:
+                        hit = cache.get(ctx_id)
+                        if hit is not None:
+                            cache.move_to_end(ctx_id)
                     if hit is not None:
-                        cache.move_to_end(ctx_id)
                         return q, hit[1], hit[2]
                     k = self.k_proj(k_input)
                     v = self.v_proj(v_input)
@@ -175,16 +179,20 @@ def install() -> bool:
                     v = self.v_norm(v.view(*v.shape[:-1], self.n_heads, self.head_dim))
                     ebytes = k.numel() * k.element_size() + v.numel() * v.element_size()
                     if ebytes <= per_block_budget:
-                        cache[ctx_id] = (None, k.detach(), v.detach(), ebytes)
-                        total = sum(entry[3] for entry in cache.values())
-                        while len(cache) > _MAX_CROSS_KV_ENTRIES or total > per_block_budget:
-                            _, evicted = cache.popitem(last=False)
-                            total -= evicted[3]
+                        with CACHE_LOCK:
+                            if getattr(self, "_rtx3050_kv_wsig", None) == wsig and getattr(self, "_rtx3050_kv_cache", None) is cache:
+                                cache[ctx_id] = (None, k.detach(), v.detach(), ebytes)
+                                total = sum(entry[3] for entry in cache.values())
+                                while len(cache) > _MAX_CROSS_KV_ENTRIES or total > per_block_budget:
+                                    _, evicted = cache.popitem(last=False)
+                                    total -= evicted[3]
                     return q, k, v
 
                 # Fallback exact match (reverse-LRU) when invoked outside fast_dit_forward
                 k = v = None
-                for idx, entry in reversed(list(cache.items())):
+                with CACHE_LOCK:
+                    snapshot = list(reversed(list(cache.items())))
+                for idx, entry in snapshot:
                     c_ctx = entry[0]
                     if (
                         c_ctx is not None
@@ -193,7 +201,9 @@ def install() -> bool:
                         and c_ctx.device == k_input.device
                         and torch.equal(c_ctx, k_input)
                     ):
-                        cache.move_to_end(idx)
+                        with CACHE_LOCK:
+                            if idx in cache:
+                                cache.move_to_end(idx)
                         k, v = entry[1], entry[2]
                         break
 
@@ -208,13 +218,15 @@ def install() -> bool:
                         + v.numel() * v.element_size()
                     )
                     if ebytes <= per_block_budget:
-                        seq = ("fb", getattr(self, "_rtx3050_kv_seq", 0) + 1)
-                        self._rtx3050_kv_seq = seq[1]
-                        cache[seq] = (k_input.detach().clone(), k.detach(), v.detach(), ebytes)
-                        total = sum(entry[3] for entry in cache.values())
-                        while len(cache) > _MAX_CROSS_KV_ENTRIES or total > per_block_budget:
-                            _, evicted = cache.popitem(last=False)
-                            total -= evicted[3]
+                        with CACHE_LOCK:
+                            if getattr(self, "_rtx3050_kv_wsig", None) == wsig and getattr(self, "_rtx3050_kv_cache", None) is cache:
+                                seq = ("fb", getattr(self, "_rtx3050_kv_seq", 0) + 1)
+                                self._rtx3050_kv_seq = seq[1]
+                                cache[seq] = (k_input.detach().clone(), k.detach(), v.detach(), ebytes)
+                                total = sum(entry[3] for entry in cache.values())
+                                while len(cache) > _MAX_CROSS_KV_ENTRIES or total > per_block_budget:
+                                    _, evicted = cache.popitem(last=False)
+                                    total -= evicted[3]
                 return q, k, v
 
         qkv = None
@@ -355,7 +367,7 @@ def install() -> bool:
 
         def _can_fuse_attn(attn_mod, mod_module) -> bool:
             return (
-                (B == 1 or not _has_custom_forward(mod_module))
+                (B == 1 or (not _has_custom_forward(mod_module) and not getattr(self, "_forward_pre_hooks", None)))
                 and type(attn_mod) is p2.Attention
                 and not _has_custom_forward(attn_mod)
                 and type(attn_mod).compute_attention is orig_compute_attention
@@ -563,7 +575,7 @@ def install() -> bool:
         x_B_T_H_W_O = self.final_layer(x_B_T_H_W_D.to(crossattn_emb.dtype), t_embedding_B_T_D, adaln_lora_B_T_3D=adaln_lora_B_T_3D)
         return self.unpatchify(x_B_T_H_W_O)[:, :, :orig_shape[-3], :orig_shape[-2], :orig_shape[-1]]
 
-    def fast_rope_forward(self, x_B_T_H_W_C, fps=None, device=None):
+    def fast_rope_forward(self, x_B_T_H_W_C, fps=None, device=None, dtype=None):
         if (
             not config.ANIMA_CACHE_ROPE
             or not is_patcher_hooks_installed()
@@ -574,35 +586,54 @@ def install() -> bool:
             or x_B_T_H_W_C.shape[1] != 1
             or (fps is not None and getattr(self, "enable_fps_modulation", False))
         ):
-            return orig_rope_forward(self, x_B_T_H_W_C, fps=fps, device=device)
+            return orig_rope_forward(self, x_B_T_H_W_C, fps=fps, device=device, dtype=dtype)
 
         _, T, H, W, _ = x_B_T_H_W_C.shape
-        dev_str = str(device if device is not None else x_B_T_H_W_C.device)
+        ds = self.dim_spatial_range
+        dt = self.dim_temporal_range
         key = (
-            int(H), int(W), dev_str,
+            int(H), int(W),
+            device is None, str(device) if device is not None else None,
+            dtype,
             float(self.h_ntk_factor), float(self.w_ntk_factor), float(self.t_ntk_factor),
-            int(self.dim_spatial_range.shape[0]), int(self.dim_temporal_range.shape[0]),
+            int(ds.shape[0]), str(ds.device),
+            int(dt.shape[0]), str(dt.device),
             bool(getattr(self, "enable_fps_modulation", False)),
         )
-        cache = getattr(self, "_rtx3050_rope_emb_cache", None)
-        if cache is None:
-            cache = OrderedDict()
-            self._rtx3050_rope_emb_cache = cache
-
-        hit = cache.get(key)
+        with CACHE_LOCK:
+            cache = getattr(self, "_rtx3050_rope_emb_cache", None)
+            if cache is None:
+                cache = OrderedDict()
+                self._rtx3050_rope_emb_cache = cache
+            hit = cache.get(key)
         if hit is not None:
-            cache.move_to_end(key)
-            return hit[0]
+            c_res, _, c_ds, c_dt = hit
+            if (
+                c_ds.shape == ds.shape and c_ds.dtype == ds.dtype and c_ds.device == ds.device
+                and c_dt.shape == dt.shape and c_dt.dtype == dt.dtype and c_dt.device == dt.device
+                and torch.equal(c_ds, ds) and torch.equal(c_dt, dt)
+            ):
+                with CACHE_LOCK:
+                    if key in cache:
+                        cache.move_to_end(key)
+                return c_res
 
-        res = orig_rope_forward(self, x_B_T_H_W_C, fps=fps, device=device)
-        r_bytes = res.numel() * res.element_size()
+        res = orig_rope_forward(self, x_B_T_H_W_C, fps=fps, device=device, dtype=dtype)
+        r_bytes = res.numel() * res.element_size() + ds.numel() * ds.element_size() + dt.numel() * dt.element_size()
         if r_bytes <= _MAX_ROPE_EMB_BYTES:
             res_det = res.detach()
-            cache[key] = (res_det, r_bytes)
-            total_bytes = sum(v[1] for v in cache.values())
-            while len(cache) > _MAX_ROPE_EMB_ENTRIES or total_bytes > _MAX_ROPE_EMB_BYTES:
-                _, evicted = cache.popitem(last=False)
-                total_bytes -= evicted[1]
+            ds_snap = ds.detach().clone()
+            dt_snap = dt.detach().clone()
+            with CACHE_LOCK:
+                cache = getattr(self, "_rtx3050_rope_emb_cache", None)
+                if cache is None:
+                    cache = OrderedDict()
+                    self._rtx3050_rope_emb_cache = cache
+                cache[key] = (res_det, r_bytes, ds_snap, dt_snap)
+                total_bytes = sum(v[1] for v in cache.values())
+                while len(cache) > _MAX_ROPE_EMB_ENTRIES or total_bytes > _MAX_ROPE_EMB_BYTES:
+                    _, evicted = cache.popitem(last=False)
+                    total_bytes -= evicted[1]
             return res_det
         return res
 

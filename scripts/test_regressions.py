@@ -728,6 +728,37 @@ def test_12_krea2_hooks_instance_patch_nonmutation_and_grad():
         blk.mlp = orig_kmlp
         assert len(mlp_sub_calls) == 1 and not torch.equal(base_out, out_sub_mlp), "Krea2 bypassed SwiGLU subclass forward!"
 
+        # Subclass override of inner `qknorm.qnorm` (RMSNorm) must NOT be bypassed by fused ck.rms_rope_!
+        qnorm_sub_calls = []
+        class _SubKreaRMS(km.RMSNorm):
+            def forward(self, xin):
+                qnorm_sub_calls.append(1)
+                return super().forward(xin) * 1.5
+        orig_qn = blk.attn.qknorm.qnorm
+        sub_qn = _SubKreaRMS(orig_qn.scale.shape[0], eps=orig_qn.eps).to(device=DEVICE, dtype=DTYPE).eval()
+        sub_qn.load_state_dict(orig_qn.state_dict())
+        blk.attn.qknorm.qnorm = sub_qn
+        out_sub_qn = blk(x.clone(), vec, freqs, transformer_options={"_rtx3050_uniform_t": True})
+        blk.attn.qknorm.qnorm = orig_qn
+        assert len(qnorm_sub_calls) == 1 and not torch.equal(base_out, out_sub_qn), "Krea2 bypassed inner qknorm.qnorm subclass!"
+
+        # Block forward_pre_hook modifying row-1 of `vec` on B=2 identical timesteps must NOT collapse row-1 gate!
+        x_b2 = torch.randn(2, 22, 128, device=DEVICE, dtype=DTYPE)
+        vec_b2 = torch.randn(1, 1, 6 * 128, device=DEVICE, dtype=DTYPE).expand(2, 1, 6 * 128).contiguous()
+        freqs_b2 = model.pe_embedder(torch.zeros(2, 22, 3, device=DEVICE, dtype=torch.float32))
+        def pre_hook_diff_vec(m, args):
+            bx, bvec, bfreqs = args[0], args[1].clone(), args[2]
+            bvec[1] = bvec[1] * 3.0 + 1.0
+            return (bx, bvec, bfreqs) + args[3:]
+        h_pre_blk = blk.register_forward_pre_hook(pre_hook_diff_vec)
+        out_pre_got = blk(x_b2.clone(), vec_b2, freqs_b2, transformer_options={"_rtx3050_uniform_t": True})
+        prev_fuse = config.KREA2_FUSE_RESIDUAL
+        config.KREA2_FUSE_RESIDUAL = False
+        out_pre_ref = blk(x_b2.clone(), vec_b2, freqs_b2, transformer_options={"_rtx3050_uniform_t": False})
+        config.KREA2_FUSE_RESIDUAL = prev_fuse
+        h_pre_blk.remove()
+        assert (out_pre_got[1] - out_pre_ref[1]).abs().max().item() < 0.05, "Krea2 block pre-hook row-1 vec collapsed!"
+
         # Modulation hook returning distinct per-row gates for B=2 identical timesteps must NOT be collapsed to row 0!
         x_b2 = torch.randn(2, 22, 128, device=DEVICE, dtype=DTYPE)
         vec_b2 = torch.randn(1, 1, 6 * 128, device=DEVICE, dtype=DTYPE).expand(2, 1, 6 * 128).contiguous()
@@ -884,7 +915,7 @@ def test_13_moss_child_hooks_block_patch_and_grad():
         out_pos = moss._forward(xm, tm, cm, {}, [], None, None, None)
         assert out_pos.shape == xm.shape
 
-        # Opt #4: MOSS B=2 CFG same-t vs diff-t residual fusion parity
+        # Opt #4: MOSS B=2 CFG same-t vs diff-t residual fusion parity AND block forward_pre_hook row-1 preservation!
         xm2 = torch.randn(2, 16, 4, 4, device=DEVICE, dtype=DTYPE)
         cm2 = torch.randn(2, 6, 64, device=DEVICE, dtype=DTYPE)
         for ts_b2 in (torch.tensor([0.5, 0.5], device=DEVICE), torch.tensor([0.2, 0.8], device=DEVICE)):
@@ -894,6 +925,23 @@ def test_13_moss_child_hooks_block_patch_and_grad():
             out_b2_ref = moss(xm2, ts_b2, cm2)
             config.MOSS_FUSE_ATTN_RESIDUAL = prev_mf
             assert (out_b2_fused - out_b2_ref).abs().max().item() < 0.05, "MOSS B=2 residual fusion mismatch!"
+
+        # Block forward_pre_hook modifying row-1 of mod[2] on B=2 identical timesteps must NOT be collapsed to row 0!
+        def moss_pre_hook(m, args):
+            bx, bmod = args[0], list(args[1])
+            g2 = bmod[2].clone()
+            g2[1] = g2[1] * 3.0 + 1.0
+            bmod[2] = g2
+            return (bx, bmod) + args[2:]
+        h_mpre = moss.layers[0].register_forward_pre_hook(moss_pre_hook)
+        ts_same = torch.tensor([0.5, 0.5], device=DEVICE)
+        out_mpre_got = moss(xm2, ts_same, cm2)
+        prev_mf = config.MOSS_FUSE_ATTN_RESIDUAL
+        config.MOSS_FUSE_ATTN_RESIDUAL = False
+        out_mpre_ref = moss(xm2, ts_same, cm2)
+        config.MOSS_FUSE_ATTN_RESIDUAL = prev_mf
+        h_mpre.remove()
+        assert (out_mpre_got[1] - out_mpre_ref[1]).abs().max().item() < 0.05, "MOSS block pre-hook row-1 mod[2] collapsed!"
 
         # Review Medium #2: MOSS RoPE cache key reflects rope_axes_dim changes
         r1 = moss.rope(4, 4, 6, DEVICE)
@@ -1147,23 +1195,46 @@ def test_15_anima_nonmutation_layernorm_hooks_and_preferred_attn():
         h_sam.remove()
         assert (out_sam_got[1] - out_sam_ref[1]).abs().max().item() < 0.05, "Anima mod hook row-1 gate collapsed!"
 
-        # 5. Opt #5: Anima VideoRopePosition3DEmb T=1 RoPE cache hit, NTK invalidation, T>1 bypass, and offload clear
+        # Block forward_pre_hook modifying row-1 of emb_B_T_D on B=2 identical timesteps
+        def anima_pre_hook(m, args):
+            bx, bemb = args[0], args[1].clone()
+            bemb[1] = bemb[1] * 3.0 + 1.0
+            return (bx, bemb) + args[2:]
+        h_apre = blk.register_forward_pre_hook(anima_pre_hook)
+        out_apre_got = blk(xb2.clone(), emb2, ctx2, transformer_options={"_rtx3050_uniform_t": True})
+        prev_af = config.ANIMA_FUSE_RESIDUAL
+        config.ANIMA_FUSE_RESIDUAL = False
+        out_apre_ref = blk(xb2.clone(), emb2, ctx2, transformer_options={"_rtx3050_uniform_t": False})
+        config.ANIMA_FUSE_RESIDUAL = prev_af
+        h_apre.remove()
+        assert (out_apre_got[1] - out_apre_ref[1]).abs().max().item() < 0.05, "Anima block pre-hook row-1 emb collapsed!"
+
+        # 5. Opt #5: Anima VideoRopePosition3DEmb T=1 RoPE cache: explicit dtype kwarg, hit, NTK/buffer mutation, device=None separation, T>1 bypass, and offload clear
         rope_emb_mod = p2.VideoRopePosition3DEmb(head_dim=32, len_h=16, len_w=16, len_t=4).to(DEVICE)
         gen_calls = []
         orig_gen = rope_emb_mod.generate_embeddings
         with patch.object(p2.VideoRopePosition3DEmb, "generate_embeddings", side_effect=lambda *a, **kw: (gen_calls.append(1), orig_gen(*a, **kw))[1]):
-            r1 = rope_emb_mod(xb2, device=DEVICE)
-            r2 = rope_emb_mod(xb2, device=DEVICE)
+            r1 = rope_emb_mod(xb2, device=DEVICE, dtype=torch.float32)
+            r2 = rope_emb_mod(xb2, device=DEVICE, dtype=torch.float32)
             assert len(gen_calls) == 1 and r1 is r2, f"Anima RoPE T=1 cache missed! calls={len(gen_calls)}"
             # NTK change invalidates key
             rope_emb_mod.h_ntk_factor *= 2.0
-            r3 = rope_emb_mod(xb2, device=DEVICE)
+            r3 = rope_emb_mod(xb2, device=DEVICE, dtype=torch.float32)
             assert len(gen_calls) == 2 and not torch.equal(r1, r3)
+            # Same-length in-place dim_spatial_range mutation invalidates key!
+            rope_emb_mod.dim_spatial_range.mul_(0.5)
+            r4 = rope_emb_mod(xb2, device=DEVICE, dtype=torch.float32)
+            assert len(gen_calls) == 3 and not torch.equal(r3, r4)
             # T > 1 bypasses cache
             xb2_vid = torch.randn(2, 3, 4, 4, 128, device=DEVICE, dtype=DTYPE)
             _ = rope_emb_mod(xb2_vid, device=DEVICE)
             _ = rope_emb_mod(xb2_vid, device=DEVICE)
-            assert len(gen_calls) == 4
+            assert len(gen_calls) == 5
+        # CPU buffers + CUDA input: device=None (returns CPU) must NOT collide with explicit device="cuda" (returns CUDA)
+        rope_cpu = p2.VideoRopePosition3DEmb(head_dim=32, len_h=16, len_w=16, len_t=4).to("cpu")
+        r_none = rope_cpu(xb2, device=None)
+        r_cuda = rope_cpu(xb2, device=DEVICE)
+        assert r_none.device.type == "cpu" and r_cuda.device.type == "cuda"
         cache_utils.clear_model_caches(rope_emb_mod)
         assert not hasattr(rope_emb_mod, "_rtx3050_rope_emb_cache")
     print("[PASS] 15. Anima non-mutation, subclass/duck Attn, mod hook B=2, RoPE cache, LayerNorm hooks & preferred_attention verified")
@@ -1406,22 +1477,50 @@ torch.save(out, os.environ["PARITY_OUT"])
 
 def test_17_vae_oom_memory_direct_tiling():
     import comfy.sd
+    import comfy.utils
     import comfy.model_management as mm
     vae_patch.clear_oom_history()
 
+    # Case 0: Invalid VAE (no `self.device` attribute) preserves upstream "VAE is invalid" error!
+    bad_vae = object.__new__(comfy.sd.VAE)
+    bad_vae.first_stage_model = None
+    bad_vae.throw_exception_if_invalid = lambda: (_ for _ in ()).throw(RuntimeError("ERROR: VAE is invalid: None"))
+    try:
+        bad_vae.decode(torch.randn(1, 4, 8, 8))
+        assert False, "Expected invalid VAE RuntimeError"
+    except RuntimeError as exc:
+        assert "VAE is invalid" in str(exc), f"Unexpected invalid VAE error: {exc}"
+
     counts = {"untiled": 0, "tiled": 0}
-    state = {"oom_on_untiled": True, "free_mem": 500 * 1024 * 1024}
+    state = {
+        "mode": "internal_recover",  # internal_recover | untiled_oom | load_oom | succeed
+        "free_pre_load": 200 * 1024 * 1024,
+        "free_post_load": 600 * 1024 * 1024,
+        "loaded": False,
+    }
 
     class _FakeFSM(nn.Module):
         def decode(self, x):
             counts["untiled"] += 1
-            if state["oom_on_untiled"]:
+            if state["mode"] == "internal_recover":
+                # Simulate VAE internal attention catching & recovering from OOM via mm.raise_non_oom
+                try:
+                    raise torch.cuda.OutOfMemoryError("internal attn chunk OOM")
+                except Exception as exc:
+                    mm.raise_non_oom(exc)
+                return torch.ones(x.shape[0], 3, x.shape[2], x.shape[3], device=x.device, dtype=x.dtype)
+            if state["mode"] == "untiled_oom":
                 raise torch.cuda.OutOfMemoryError("simulated VAE untiled OOM")
             return torch.ones(x.shape[0], 3, x.shape[2], x.shape[3], device=x.device, dtype=x.dtype)
 
     class _FakePatcher:
         def get_free_memory(self, dev):
-            return state["free_mem"]
+            return state["free_post_load"] if state["loaded"] else state["free_pre_load"]
+
+    def _fake_load_models_gpu(models, **kw):
+        if state["mode"] == "load_oom":
+            raise torch.cuda.OutOfMemoryError("simulated load_models_gpu OOM")
+        state["loaded"] = True
 
     vae = object.__new__(comfy.sd.VAE)
     vae.first_stage_model = _FakeFSM()
@@ -1433,30 +1532,54 @@ def test_17_vae_oom_memory_direct_tiling():
     vae.extra_1d_channel = None
     vae.handles_tiling = False
     vae.disable_offload = False
+    vae.upscale_ratio = 1
+    vae.output_channels = 3
     vae.working_dtypes = [torch.float16]
     vae.throw_exception_if_invalid = lambda: None
     vae.memory_used_decode = lambda shape, dtype: 100 * 1024 * 1024
     vae.vae_output_dtype = lambda: torch.float32
     vae.process_output = lambda img: img
-    vae.decode_tiled_ = lambda s: (counts.__setitem__("tiled", counts["tiled"] + 1), torch.ones(s.shape[0], 3, s.shape[2], s.shape[3]))[1]
+
+    def _fake_tiled_scale(samples, fn, *a, **kw):
+        counts["tiled"] += 1
+        return torch.ones(samples.shape[0], 3, samples.shape[2], samples.shape[3])
 
     samples = torch.randn(1, 4, 32, 32)
-    with patch.object(mm, "load_models_gpu", lambda *a, **kw: None):
-        # Call 1: untiled OOMs -> falls back to tiled -> records watermark (500 MiB)
+    with patch.object(mm, "load_models_gpu", _fake_load_models_gpu), \
+         patch.object(comfy.utils, "tiled_scale", _fake_tiled_scale):
+        # Case 1: Internal VAE attention OOM self-recovery must NOT falsely record tiled fallback!
+        state["loaded"] = False
+        out_rec = vae.decode(samples)
+        assert out_rec.shape == (1, 32, 32, 3) and counts == {"untiled": 1, "tiled": 0}, counts
+        assert len(vae_patch._OOM_HISTORY) == 0, "Internal attention OOM falsely recorded in VAE OOM history!"
+
+        # Case 2: True untiled OOM -> falls back to real VAE.decode_tiled_ (3 tiled_scale calls) -> records POST-LOAD free (600 MiB)
+        state["mode"] = "untiled_oom"
+        state["loaded"] = False
         out1 = vae.decode(samples)
-        assert out1.shape == (1, 32, 32, 3) and counts == {"untiled": 1, "tiled": 1}, counts
+        assert out1.shape == (1, 32, 32, 3) and counts == {"untiled": 2, "tiled": 3}, counts
+        assert next(iter(vae_patch._OOM_HISTORY.values())) == 600 * 1024 * 1024
 
-        # Call 2: same free VRAM (500 MiB <= watermark + 64 MiB) -> skips doomed untiled attempt completely!
+        # Case 3: Next call at same POST-LOAD free (600 MiB, even with different pre-load free!) skips untiled completely!
+        state["loaded"] = False
         out2 = vae.decode(samples)
-        assert out2.shape == (1, 32, 32, 3) and counts == {"untiled": 1, "tiled": 2}, f"Did not skip doomed untiled decode: {counts}"
+        assert out2.shape == (1, 32, 32, 3) and counts == {"untiled": 2, "tiled": 6}, f"Did not skip doomed untiled decode: {counts}"
 
-        # Call 3: free VRAM recovered (+200 MiB) and untiled succeeds -> tries untiled again & clears watermark!
-        state["free_mem"] = 700 * 1024 * 1024
-        state["oom_on_untiled"] = False
+        # Case 4: OOM inside load_models_gpu itself STILL recovers cleanly via tiled decode (never propagates OOM!)
+        state["mode"] = "load_oom"
+        state["loaded"] = False
+        out_loom = vae.decode(samples)
+        assert out_loom.shape == (1, 32, 32, 3) and counts == {"untiled": 2, "tiled": 9}, f"load_models_gpu OOM failed to tile: {counts}"
+
+        # Case 5: Post-load free VRAM recovers (+200 MiB > 600+64 MiB) -> retries untiled, succeeds & clears watermark!
+        state["mode"] = "succeed"
+        state["free_post_load"] = 800 * 1024 * 1024
+        state["loaded"] = False
         out3 = vae.decode(samples)
-        assert out3.shape == (1, 32, 32, 3) and counts == {"untiled": 2, "tiled": 2}, f"Did not recover when VRAM freed: {counts}"
+        assert out3.shape == (1, 32, 32, 3) and counts == {"untiled": 3, "tiled": 9}, f"Did not recover when VRAM freed: {counts}"
+        assert len(vae_patch._OOM_HISTORY) == 0
     vae_patch.clear_oom_history()
-    print("[PASS] 17. 2D VAE OOM-memory direct-tiling skips doomed untiled retries and auto-recovers when VRAM frees")
+    print("[PASS] 17. 2D VAE OOM-memory direct-tiling (invalid VAE, attn self-recover, load OOM, post-load watermark & recovery) verified")
 
 
 if __name__ == "__main__":
