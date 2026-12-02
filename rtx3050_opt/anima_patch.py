@@ -591,13 +591,21 @@ def install() -> bool:
         _, T, H, W, _ = x_B_T_H_W_C.shape
         ds = self.dim_spatial_range
         dt = self.dim_temporal_range
+        if device is None:
+            dev_key = None
+        else:
+            d_obj = torch.device(device)
+            if d_obj.type == "cuda" and d_obj.index is None:
+                dev_key = ("cuda", torch.cuda.current_device())
+            else:
+                dev_key = (d_obj.type, d_obj.index)
         key = (
             int(H), int(W),
-            device is None, str(device) if device is not None else None,
+            dev_key,
             dtype,
             float(self.h_ntk_factor), float(self.w_ntk_factor), float(self.t_ntk_factor),
-            int(ds.shape[0]), str(ds.device),
-            int(dt.shape[0]), str(dt.device),
+            int(ds.shape[0]), (ds.device.type, ds.device.index),
+            int(dt.shape[0]), (dt.device.type, dt.device.index),
             bool(getattr(self, "enable_fps_modulation", False)),
         )
         with CACHE_LOCK:
@@ -614,7 +622,7 @@ def install() -> bool:
                 and torch.equal(c_ds, ds) and torch.equal(c_dt, dt)
             ):
                 with CACHE_LOCK:
-                    if key in cache:
+                    if getattr(self, "_rtx3050_rope_emb_cache", None) is cache and key in cache:
                         cache.move_to_end(key)
                 return c_res
 
@@ -625,15 +633,13 @@ def install() -> bool:
             ds_snap = ds.detach().clone()
             dt_snap = dt.detach().clone()
             with CACHE_LOCK:
-                cache = getattr(self, "_rtx3050_rope_emb_cache", None)
-                if cache is None:
-                    cache = OrderedDict()
-                    self._rtx3050_rope_emb_cache = cache
-                cache[key] = (res_det, r_bytes, ds_snap, dt_snap)
-                total_bytes = sum(v[1] for v in cache.values())
-                while len(cache) > _MAX_ROPE_EMB_ENTRIES or total_bytes > _MAX_ROPE_EMB_BYTES:
-                    _, evicted = cache.popitem(last=False)
-                    total_bytes -= evicted[1]
+                # Never resurrect a cache dict that clear_model_caches() deleted mid-computation
+                if getattr(self, "_rtx3050_rope_emb_cache", None) is cache:
+                    cache[key] = (res_det, r_bytes, ds_snap, dt_snap)
+                    total_bytes = sum(v[1] for v in cache.values())
+                    while len(cache) > _MAX_ROPE_EMB_ENTRIES or total_bytes > _MAX_ROPE_EMB_BYTES:
+                        _, evicted = cache.popitem(last=False)
+                        total_bytes -= evicted[1]
             return res_det
         return res
 

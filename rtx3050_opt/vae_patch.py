@@ -2,19 +2,18 @@
 
 Remembers `(vae_model, shape, dtype, device)` combinations where top-level `VAE.decode()`
 actually fell back to ComfyUI's tiled 2D decode path (`decode_tiled_` / `_decode_tiled_owned`)
-along with the post-load free-VRAM watermark. On subsequent identical decodes when post-load
-free VRAM is still at or below that watermark (+64 MiB hysteresis), skips the doomed untiled
-decode attempt + OOM allocator cleanup and routes directly to ComfyUI's tiled 2D decode path.
+along with the exact post-load `free_memory` watermark observed inside `VAE.decode()`.
+On subsequent identical decodes when post-load free VRAM is still at or below that watermark
+(+64 MiB hysteresis), skips the doomed untiled decode attempt + OOM allocator cleanup and
+routes directly to ComfyUI's tiled 2D decode path.
 
 Design guarantees:
-  - Calls `throw_exception_if_invalid()` BEFORE accessing `self.device`, preserving ComfyUI's
-    invalid-VAE diagnostics.
-  - Detects top-level tiled fallback by observing `decode_tiled_` / `_decode_tiled_owned`
-    rather than global `raise_non_oom`, so internal VAE attention OOM self-recovery that still
-    completes untiled decode is NEVER falsely recorded.
-  - Wraps `load_models_gpu()` in the same OOM fallback guard as upstream `VAE.decode`, so an
-    OOM during model load still recovers cleanly via tiled decode.
-  - Records and compares `free_memory` at the exact same post-load point.
+  - Zero duplicate `load_models_gpu()` calls on normal decodes (no pre-load when no OOM
+    history exists; observes `ModelPatcher.get_free_memory()` inside upstream `VAE.decode`).
+  - Calls `throw_exception_if_invalid()` BEFORE accessing `self.device`.
+  - Detects top-level tiled fallback via `decode_tiled_` / `_decode_tiled_owned`, so internal
+    VAE attention OOM self-recovery that completes untiled decode is NEVER falsely recorded.
+  - Wraps direct-tiled path `load_models_gpu()` in the same OOM fallback guard as upstream.
 """
 
 from collections import OrderedDict
@@ -44,12 +43,22 @@ def install() -> bool:
         return True
 
     import comfy.model_management as mm
+    import comfy.model_patcher as mp
     import comfy.model_prefetch
     import comfy.sd
 
     orig_decode = comfy.sd.VAE.decode
     orig_decode_tiled_ = comfy.sd.VAE.decode_tiled_
     orig_decode_tiled_owned = comfy.sd.VAE._decode_tiled_owned
+    orig_get_free_memory = mp.ModelPatcher.get_free_memory
+
+    def tracked_get_free_memory(self, device):
+        val = orig_get_free_memory(self, device)
+        if getattr(_TLS, "in_vae_decode", False) and self is getattr(_TLS, "active_patcher", None):
+            # Capture the exact post-load free_memory measured by upstream VAE.decode (before tiled fallback)
+            if not getattr(_TLS, "tiled_fallback_used", False):
+                _TLS.last_free_mem = val
+        return val
 
     def tracked_decode_tiled_(self, *args, **kwargs):
         if getattr(_TLS, "in_vae_decode", False):
@@ -100,66 +109,69 @@ def install() -> bool:
             if recorded_free is not None:
                 _OOM_HISTORY.move_to_end(key)
 
-        # Load VAE once under the same OOM protection as upstream `VAE.decode` so both
-        # recording and comparison use the exact same post-load `free_memory` point.
-        load_oom = False
-        free_after_load = None
-        with mm.cuda_device_context(self.device):
-            try:
-                memory_used = self.memory_used_decode(samples_eff.shape, self.vae_dtype)
-                with comfy.model_prefetch.pause_malloc_graph():
-                    mm.load_models_gpu([self.patcher], memory_required=memory_used, force_full_load=self.disable_offload)
-                free_after_load = self.patcher.get_free_memory(self.device)
-            except Exception as e:
-                mm.raise_non_oom(e)
-                logging.warning("Warning: Ran out of memory loading VAE for regular decoding, retrying with tiled VAE decoding.")
-                load_oom = True
+        # Only pre-load when an OOM watermark exists; normal first-time decodes go straight to
+        # `orig_decode` with ZERO duplicate `load_models_gpu()` calls.
+        if recorded_free is not None:
+            load_oom = False
+            free_after_load = None
+            with mm.cuda_device_context(self.device):
+                try:
+                    memory_used = self.memory_used_decode(samples_eff.shape, self.vae_dtype)
+                    with comfy.model_prefetch.pause_malloc_graph():
+                        mm.load_models_gpu([self.patcher], memory_required=memory_used, force_full_load=self.disable_offload)
+                    free_after_load = self.patcher.get_free_memory(self.device)
+                except Exception as e:
+                    mm.raise_non_oom(e)
+                    logging.warning("Warning: Ran out of memory loading VAE for regular decoding, retrying with tiled VAE decoding.")
+                    load_oom = True
 
-            if load_oom:
-                free_now = self.patcher.get_free_memory(self.device)
-                out = _run_tiled_2d(self, samples_eff)
-                with _OOM_LOCK:
-                    prev_val = _OOM_HISTORY.get(key, 0)
-                    _OOM_HISTORY[key] = max(prev_val, int(free_now))
-                    _OOM_HISTORY.move_to_end(key)
-                    while len(_OOM_HISTORY) > _MAX_OOM_HISTORY:
-                        _OOM_HISTORY.popitem(last=False)
-                return out
+                if load_oom:
+                    # Keep existing post-load watermark intact (do not overwrite with post-failure free mem)
+                    return _run_tiled_2d(self, samples_eff)
 
-            if recorded_free is not None and free_after_load <= recorded_free + _VRAM_HYSTERESIS_BYTES:
-                logger.info(
-                    "[rtx3050_comfy_opt] Skipping doomed untiled 2D VAE decode (shape=%s, post-load free=%d MiB <= OOM watermark %d MiB); tiling directly.",
-                    tuple(samples_eff.shape),
-                    free_after_load // (1024 * 1024),
-                    recorded_free // (1024 * 1024),
-                )
-                return _run_tiled_2d(self, samples_eff)
+                if free_after_load <= recorded_free + _VRAM_HYSTERESIS_BYTES:
+                    logger.info(
+                        "[rtx3050_comfy_opt] Skipping doomed untiled 2D VAE decode (shape=%s, post-load free=%d MiB <= OOM watermark %d MiB); tiling directly.",
+                        tuple(samples_eff.shape),
+                        free_after_load // (1024 * 1024),
+                        recorded_free // (1024 * 1024),
+                    )
+                    return _run_tiled_2d(self, samples_eff)
 
-        # Normal path: run upstream VAE.decode and observe whether top-level tiled fallback was entered
+        # Normal path (or VRAM recovered above watermark): run upstream VAE.decode once and observe
+        # BOTH its exact post-load `free_memory` and whether top-level tiled fallback was entered.
         prev_in = getattr(_TLS, "in_vae_decode", False)
         prev_tiled = getattr(_TLS, "tiled_fallback_used", False)
+        prev_patcher = getattr(_TLS, "active_patcher", None)
+        prev_free = getattr(_TLS, "last_free_mem", None)
         _TLS.in_vae_decode = True
         _TLS.tiled_fallback_used = False
+        _TLS.active_patcher = self.patcher
+        _TLS.last_free_mem = None
         try:
             out = orig_decode(self, samples_in, vae_options=vae_options)
             tiled_fallback = bool(_TLS.tiled_fallback_used)
+            observed_free = _TLS.last_free_mem
         finally:
             _TLS.in_vae_decode = prev_in
             _TLS.tiled_fallback_used = prev_tiled
+            _TLS.active_patcher = prev_patcher
+            _TLS.last_free_mem = prev_free
 
         with _OOM_LOCK:
-            if tiled_fallback:
+            if tiled_fallback and observed_free is not None:
                 prev_val = _OOM_HISTORY.get(key, 0)
-                _OOM_HISTORY[key] = max(prev_val, int(free_after_load))
+                _OOM_HISTORY[key] = max(prev_val, int(observed_free))
                 _OOM_HISTORY.move_to_end(key)
                 while len(_OOM_HISTORY) > _MAX_OOM_HISTORY:
                     _OOM_HISTORY.popitem(last=False)
-            elif key in _OOM_HISTORY:
+            elif not tiled_fallback and key in _OOM_HISTORY:
                 # Untiled decode succeeded at higher free VRAM -> drop stale OOM record
                 del _OOM_HISTORY[key]
 
         return out
 
+    mp.ModelPatcher.get_free_memory = tracked_get_free_memory
     comfy.sd.VAE.decode_tiled_ = tracked_decode_tiled_
     comfy.sd.VAE._decode_tiled_owned = tracked_decode_tiled_owned
     comfy.sd.VAE.decode = fast_vae_decode

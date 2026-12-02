@@ -548,15 +548,13 @@ def install() -> bool:
                 f_bytes = freqs.numel() * freqs.element_size()
                 if f_bytes <= _MAX_PE_CACHE_BYTES:
                     with CACHE_LOCK:
-                        pe_cache = getattr(self, "_rtx3050_pe_cache", None)
-                        if pe_cache is None:
-                            pe_cache = OrderedDict()
-                            self._rtx3050_pe_cache = pe_cache
-                        pe_cache[pe_key] = (freqs, f_bytes)
-                        total_bytes = sum(v[1] for v in pe_cache.values())
-                        while len(pe_cache) > _MAX_PE_ENTRIES or total_bytes > _MAX_PE_CACHE_BYTES:
-                            _, evicted = pe_cache.popitem(last=False)
-                            total_bytes -= evicted[1]
+                        # Never resurrect a cache dict cleared by offload mid-computation
+                        if getattr(self, "_rtx3050_pe_cache", None) is pe_cache:
+                            pe_cache[pe_key] = (freqs, f_bytes)
+                            total_bytes = sum(v[1] for v in pe_cache.values())
+                            while len(pe_cache) > _MAX_PE_ENTRIES or total_bytes > _MAX_PE_CACHE_BYTES:
+                                _, evicted = pe_cache.popitem(last=False)
+                                total_bytes -= evicted[1]
         else:
             imgpos = _make_imgpos()
             txtpos = torch.zeros(bs, txtlen, 3, device=device, dtype=torch.float32)

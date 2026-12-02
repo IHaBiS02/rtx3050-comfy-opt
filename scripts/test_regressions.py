@@ -1235,8 +1235,15 @@ def test_15_anima_nonmutation_layernorm_hooks_and_preferred_attn():
         r_none = rope_cpu(xb2, device=None)
         r_cuda = rope_cpu(xb2, device=DEVICE)
         assert r_none.device.type == "cpu" and r_cuda.device.type == "cuda"
+        # Concurrent clear_model_caches() mid-computation must NOT resurrect _rtx3050_rope_emb_cache!
         cache_utils.clear_model_caches(rope_emb_mod)
-        assert not hasattr(rope_emb_mod, "_rtx3050_rope_emb_cache")
+        def gen_and_clear(*a, **kw):
+            out = orig_gen(*a, **kw)
+            cache_utils.clear_model_caches(rope_emb_mod)
+            return out
+        with patch.object(p2.VideoRopePosition3DEmb, "generate_embeddings", side_effect=gen_and_clear):
+            _ = rope_emb_mod(xb2, device=DEVICE, dtype=torch.float32)
+        assert not hasattr(rope_emb_mod, "_rtx3050_rope_emb_cache"), "RoPE cache resurrected after mid-computation clear_model_caches()!"
     print("[PASS] 15. Anima non-mutation, subclass/duck Attn, mod hook B=2, RoPE cache, LayerNorm hooks & preferred_attention verified")
 
 
@@ -1491,36 +1498,38 @@ def test_17_vae_oom_memory_direct_tiling():
     except RuntimeError as exc:
         assert "VAE is invalid" in str(exc), f"Unexpected invalid VAE error: {exc}"
 
-    counts = {"untiled": 0, "tiled": 0}
+    counts = {"untiled": 0, "tiled": 0, "tiled_fn_calls": 0, "loads": 0}
     state = {
         "mode": "internal_recover",  # internal_recover | untiled_oom | load_oom | succeed
-        "free_pre_load": 200 * 1024 * 1024,
         "free_post_load": 600 * 1024 * 1024,
-        "loaded": False,
     }
 
     class _FakeFSM(nn.Module):
         def decode(self, x):
-            counts["untiled"] += 1
-            if state["mode"] == "internal_recover":
-                # Simulate VAE internal attention catching & recovering from OOM via mm.raise_non_oom
-                try:
-                    raise torch.cuda.OutOfMemoryError("internal attn chunk OOM")
-                except Exception as exc:
-                    mm.raise_non_oom(exc)
-                return torch.ones(x.shape[0], 3, x.shape[2], x.shape[3], device=x.device, dtype=x.dtype)
-            if state["mode"] == "untiled_oom":
+            # When called from tiled_scale on smaller tile or untiled full tensor
+            if x.shape[-1] == 32 and state["mode"] == "untiled_oom":
+                counts["untiled"] += 1
                 raise torch.cuda.OutOfMemoryError("simulated VAE untiled OOM")
+            if x.shape[-1] == 32:
+                counts["untiled"] += 1
+                if state["mode"] == "internal_recover":
+                    try:
+                        raise torch.cuda.OutOfMemoryError("internal attn chunk OOM")
+                    except Exception as exc:
+                        mm.raise_non_oom(exc)
             return torch.ones(x.shape[0], 3, x.shape[2], x.shape[3], device=x.device, dtype=x.dtype)
 
-    class _FakePatcher:
-        def get_free_memory(self, dev):
-            return state["free_post_load"] if state["loaded"] else state["free_pre_load"]
+    # Real ModelPatcher subclass so vae_patch's tracked ModelPatcher.get_free_memory executes!
+    class _FakePatcher(mp.ModelPatcher):
+        def __init__(self):
+            self.pinned = set()
+        def __del__(self):
+            pass
 
     def _fake_load_models_gpu(models, **kw):
+        counts["loads"] += 1
         if state["mode"] == "load_oom":
             raise torch.cuda.OutOfMemoryError("simulated load_models_gpu OOM")
-        state["loaded"] = True
 
     vae = object.__new__(comfy.sd.VAE)
     vae.first_stage_model = _FakeFSM()
@@ -1542,44 +1551,45 @@ def test_17_vae_oom_memory_direct_tiling():
 
     def _fake_tiled_scale(samples, fn, *a, **kw):
         counts["tiled"] += 1
+        # Actually invoke `fn` on a smaller tile slice so real tiled decode path is exercised!
+        tile_out = fn(samples[:, :, :8, :8])
+        assert tile_out.shape == (samples.shape[0], 3, 8, 8)
+        counts["tiled_fn_calls"] += 1
         return torch.ones(samples.shape[0], 3, samples.shape[2], samples.shape[3])
 
     samples = torch.randn(1, 4, 32, 32)
     with patch.object(mm, "load_models_gpu", _fake_load_models_gpu), \
+         patch.object(mm, "get_free_memory", lambda dev: state["free_post_load"]), \
          patch.object(comfy.utils, "tiled_scale", _fake_tiled_scale):
-        # Case 1: Internal VAE attention OOM self-recovery must NOT falsely record tiled fallback!
-        state["loaded"] = False
+        # Case 1: Normal decode calls load_models_gpu EXACTLY ONCE (zero duplicate load!) and internal attn OOM is NOT recorded!
         out_rec = vae.decode(samples)
-        assert out_rec.shape == (1, 32, 32, 3) and counts == {"untiled": 1, "tiled": 0}, counts
+        assert out_rec.shape == (1, 32, 32, 3) and counts["loads"] == 1 and counts["untiled"] == 1 and counts["tiled"] == 0, counts
         assert len(vae_patch._OOM_HISTORY) == 0, "Internal attention OOM falsely recorded in VAE OOM history!"
 
-        # Case 2: True untiled OOM -> falls back to real VAE.decode_tiled_ (3 tiled_scale calls) -> records POST-LOAD free (600 MiB)
+        # Case 2: First-time untiled OOM -> load_models_gpu called ONCE -> falls back to tiled -> records exact orig_decode free (600 MiB)
         state["mode"] = "untiled_oom"
-        state["loaded"] = False
         out1 = vae.decode(samples)
-        assert out1.shape == (1, 32, 32, 3) and counts == {"untiled": 2, "tiled": 3}, counts
+        assert out1.shape == (1, 32, 32, 3) and counts["loads"] == 2 and counts["untiled"] == 2 and counts["tiled"] == 3 and counts["tiled_fn_calls"] == 3, counts
         assert next(iter(vae_patch._OOM_HISTORY.values())) == 600 * 1024 * 1024
 
-        # Case 3: Next call at same POST-LOAD free (600 MiB, even with different pre-load free!) skips untiled completely!
-        state["loaded"] = False
+        # Case 3: Next call at same post-load free (600 MiB) -> load_models_gpu called ONCE, skips untiled completely!
         out2 = vae.decode(samples)
-        assert out2.shape == (1, 32, 32, 3) and counts == {"untiled": 2, "tiled": 6}, f"Did not skip doomed untiled decode: {counts}"
+        assert out2.shape == (1, 32, 32, 3) and counts["loads"] == 3 and counts["untiled"] == 2 and counts["tiled"] == 6, f"Unexpected counts: {counts}"
 
-        # Case 4: OOM inside load_models_gpu itself STILL recovers cleanly via tiled decode (never propagates OOM!)
+        # Case 4: OOM inside load_models_gpu itself STILL recovers via tiled decode AND preserves existing 600 MiB watermark!
         state["mode"] = "load_oom"
-        state["loaded"] = False
         out_loom = vae.decode(samples)
-        assert out_loom.shape == (1, 32, 32, 3) and counts == {"untiled": 2, "tiled": 9}, f"load_models_gpu OOM failed to tile: {counts}"
+        assert out_loom.shape == (1, 32, 32, 3) and counts["loads"] == 4 and counts["untiled"] == 2 and counts["tiled"] == 9, counts
+        assert next(iter(vae_patch._OOM_HISTORY.values())) == 600 * 1024 * 1024
 
         # Case 5: Post-load free VRAM recovers (+200 MiB > 600+64 MiB) -> retries untiled, succeeds & clears watermark!
         state["mode"] = "succeed"
         state["free_post_load"] = 800 * 1024 * 1024
-        state["loaded"] = False
         out3 = vae.decode(samples)
-        assert out3.shape == (1, 32, 32, 3) and counts == {"untiled": 3, "tiled": 9}, f"Did not recover when VRAM freed: {counts}"
+        assert out3.shape == (1, 32, 32, 3) and counts["untiled"] == 3 and counts["tiled"] == 9, f"Did not recover when VRAM freed: {counts}"
         assert len(vae_patch._OOM_HISTORY) == 0
     vae_patch.clear_oom_history()
-    print("[PASS] 17. 2D VAE OOM-memory direct-tiling (invalid VAE, attn self-recover, load OOM, post-load watermark & recovery) verified")
+    print("[PASS] 17. 2D VAE single-load, invalid VAE, attn self-recover, load OOM, exact watermark & recovery verified")
 
 
 if __name__ == "__main__":

@@ -139,15 +139,13 @@ def install() -> bool:
         r_bytes = res.numel() * res.element_size()
         if r_bytes <= _MAX_ROPE_CACHE_BYTES:
             with CACHE_LOCK:
-                cache = getattr(self, "_rtx3050_rope_cache", None)
-                if cache is None:
-                    cache = OrderedDict()
-                    self._rtx3050_rope_cache = cache
-                cache[key] = (res, r_bytes)
-                total_bytes = sum(v[1] for v in cache.values())
-                while len(cache) > _MAX_ROPE_ENTRIES or total_bytes > _MAX_ROPE_CACHE_BYTES:
-                    _, evicted = cache.popitem(last=False)
-                    total_bytes -= evicted[1]
+                # Never resurrect a cache dict cleared by offload mid-computation
+                if getattr(self, "_rtx3050_rope_cache", None) is cache:
+                    cache[key] = (res, r_bytes)
+                    total_bytes = sum(v[1] for v in cache.values())
+                    while len(cache) > _MAX_ROPE_ENTRIES or total_bytes > _MAX_ROPE_CACHE_BYTES:
+                        _, evicted = cache.popitem(last=False)
+                        total_bytes -= evicted[1]
         return res
 
     def fast_te_forward(self, x, pe, transformer_options={}, mask=None):
