@@ -188,3 +188,63 @@
   4. `comfy.ldm.moss_image.model.{MOSSImage.rope, TextEmbedder.forward, situ}` & `comfy.ops.INPUT_ACT_EAGER["situ"]`: MOSS-Image 캐싱 및 Triton `situ` 융합.
   5. `comfy.ldm.modules.diffusionmodules.openaimodel.UNetModel` & `comfy.ldm.modules.attention.{GEGLU, CrossAttention}`: SDXL 스코프 `fp16_acc`, Triton `GEGLU`, 하이브리드 어텐션, Cross-Attn KV 캐시.
 - **안전성**: 학습 모드(`in_training`), 비-CUDA 텐서, `timestep_zero_index`, 커스텀 `attn1_patch` 등 예외 경로는 자동으로 ComfyUI 원본 메서드로 폴백합니다.
+
+---
+
+## 8. 최종 3-Way 풀 End-to-End 벤치마크 (`vanilla_sdpa` vs `ck_only` vs `full_opt`)
+
+최종 버전(`rtx3050-comfy-opt` + `ComfyUI 0.47.0`)에서 **CLIP 인코딩 → 모델 로드 → 풀 KSampler → 실제 VAE 디코드 → PNG 저장**까지 전 과정을 독립 서브프로세스로 실행하여 3가지 모드를 직접 비교했습니다 (`scripts/bench_3way_e2e.py`, 시드 `20261202`, 원시 데이터: `benchmarks/final_3way_e2e.json`):
+
+1. **`vanilla_sdpa`**: 최적화 미적용 (`RTX3050_OPT_ENABLE=0`, 기본 PyTorch SDPA `attention_pytorch`)
+2. **`ck_only`**: ComfyUI `--use-ck-attention`만 단독 적용 (`RTX3050_OPT_ENABLE=0`, `attention_comfy_kitchen_int8`)
+3. **`full_opt`**: `rtx3050-comfy-opt` + `--use-ck-attention` 전체 적용 (`RTX3050_OPT_ENABLE=1`, `attention_comfy_kitchen_int8` + 하이브리드 SDPA 라우팅)
+
+### 8.1 생성 시간 / 피크 RAM (`VmHWM`) / 피크 VRAM 비교
+
+| 모델 (해상도 / 스텝 / 설정) | 모드 | 총 E2E (s) | KSampler (s) | Steady `s/it` | VAE (s) | 피크 RAM (GiB) | 피크 VRAM (MiB) | `full_opt` 가속 (E2E / `s/it`) |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| **SDXL Animagine 4.0 FP16**<br>`1024×1024`, 28st, CFG 7.0, `euler_a/normal` | `vanilla_sdpa` | 54.30 | 41.71 | 1.482 | 2.07 | 13.97 | 2,553 | 기준 |
+| | `ck_only` | 50.57 | 41.97 | 1.492 | 2.06 | 13.97 | 2,553 | vs `ck`: **1.09×** / **1.15×** |
+| | **`full_opt`** | **46.43** | **36.87** | **1.298** | 2.08 | 13.97 | **2,550** | vs `vanilla`: **1.17×** / **1.14×** |
+| **Anima v1.1 INT8**<br>`896×1152`, 24st, CFG 4.0, `er_sde/simple` | `vanilla_sdpa` | 59.84 | 51.30 | 2.047 | 2.21 | 5.03 | 2,472 | 기준 |
+| | `ck_only` | 58.47 | 51.10 | 2.054 | 1.75 | 5.09 | 2,473 | vs `ck`: **1.14×** / **1.15×** |
+| | **`full_opt`** | **51.38** | **44.80** | **1.785** | **1.70** | 5.11 | 2,684 | vs `vanilla`: **1.16×** / **1.15×** |
+| **Anima 2.9B INT8**<br>`1024×1024`, 20st, CFG 4.0, `er_sde/sgm_uniform` | `vanilla_sdpa` | 64.78 | 56.87 | 2.714 | 2.17 | 5.47 | 2,473 | 기준 |
+| | `ck_only` | 63.71 | 56.84 | 2.737 | 1.82 | 5.49 | 2,473 | vs `ck`: **1.13×** / **1.16×** |
+| | **`full_opt`** | **56.57** | **49.49** | **2.359** | **1.75** | 5.52 | 2,747 | vs `vanilla`: **1.15×** / **1.15×** |
+| **MOSS-Image SFT INT8**<br>`1024×1024`, 20st, CFG 2.5, `er_sde/simple` | `vanilla_sdpa` | 136.16 | 112.33 | 4.988 | 2.67 | 13.73 | 1,910 | 기준 |
+| | `ck_only` | 144.00 | 121.07 | 4.927 | 2.58 | 13.47 | 1,910 | vs `ck`: **1.13×** / **1.06×** |
+| | **`full_opt`** | **127.13** | **106.27** | **4.657** | **2.45** | **12.16** | 1,940 | vs `vanilla`: **1.07×** / **1.07×** |
+| **Krea 2 Raw INT8**<br>`1024×1024`, 16st, CFG 5.5, `euler/simple` | `vanilla_sdpa` | 242.71 | 216.00 | 11.737 | 13.97 | 14.29 | 2,801 | 기준 |
+| | `ck_only` | 227.77 | 212.27 | 11.523 | 3.29 | 14.76 | 2,801 | vs `ck`: **1.21×** / **1.13×** |
+| | **`full_opt`** | **187.56** | **172.72** | **10.234** | **3.15** | 18.61 | **2,729** | vs `vanilla`: **1.29×** / **1.15×** |
+
+- **RAM 패턴 해설**:
+  - **MOSS-Image**는 `full_opt`에서 피크 RAM이 **13.73 → 12.16 GiB (-1.57 GiB)** 로 오히려 줄어듭니다 (`TextEmbedder` CPU 재할당/오프로드 오버헤드 및 fast_disk 스트리밍 절감 효과).
+  - **Krea 2 Raw (16B)** 는 `full_opt`에서 `MAX_PINNED_MEMORY=5.2 GiB` 풀 활용으로 피크 RAM이 `14.29 → 18.61 GiB` (+4.32 GiB) 증가하는 대신, 첫 스텝 로드(`39.98s → 19.35s`)와 전체 E2E 시간을 **-55.15초 (1.29×)** 단축하고 피크 VRAM도 `2,801 → 2,729 MiB`로 오히려 줄입니다.
+  - **SDXL / Anima v1.1 / Anima 2.9B**는 피크 RAM 증가가 **+0.00 ~ +0.08 GiB**로 사실상 동일합니다.
+
+### 8.2 최종 출력 PNG 이미지 차이 비교 (`PSNR` / `11×11 Windowed SSIM` / `Global SSIM` / `MAE`)
+
+| 모델 | 비교 쌍 | PSNR (dB) | Windowed SSIM | Global SSIM | MAE (`/255`) | MaxDiff | `>8/255` 픽셀 비율 |
+|---|---|---:|---:|---:|---:|---:|---:|
+| **SDXL Animagine 4.0** | `full_opt` vs `vanilla_sdpa` | **23.95** | **0.8260** | **0.9780** | **8.24** | 235 | 25.75% |
+| | `full_opt` vs `ck_only` | 24.14 | 0.8224 | 0.9791 | 8.12 | 242 | 25.64% |
+| | `ck_only` vs `vanilla_sdpa` | 22.89 | 0.7854 | 0.9719 | 9.56 | 243 | 30.45% |
+| **Anima v1.1 INT8** | `full_opt` vs `vanilla_sdpa` | **22.52** | **0.8780** | **0.9667** | **8.09** | 246 | 20.98% |
+| | `full_opt` vs `ck_only` | 17.74 | 0.7429 | 0.9018 | 15.10 | 252 | 32.52% |
+| | `ck_only` vs `vanilla_sdpa` | 17.84 | 0.7523 | 0.9032 | 14.97 | 252 | 32.94% |
+| **Anima 2.9B INT8** | `full_opt` vs `vanilla_sdpa` | **24.62** | **0.9057** | **0.9826** | **6.46** | 240 | 18.21% |
+| | `full_opt` vs `ck_only` | 25.34 | 0.9007 | 0.9854 | 6.20 | 242 | 18.05% |
+| | `ck_only` vs `vanilla_sdpa` | 24.42 | 0.8930 | 0.9818 | 6.74 | 235 | 18.39% |
+| **MOSS-Image SFT INT8** | `full_opt` vs `vanilla_sdpa` | **28.51** | **0.9515** | **0.9853** | **4.69** | 182 | 12.45% |
+| | `full_opt` vs `ck_only` | 26.53 | 0.9408 | 0.9773 | 5.69 | 204 | 14.21% |
+| | `ck_only` vs `vanilla_sdpa` | 27.73 | 0.9503 | 0.9820 | 4.71 | 202 | 12.75% |
+| **Krea 2 Raw INT8** | `full_opt` vs `vanilla_sdpa` | 22.99 | 0.7793 | 0.9715 | 8.71 | 229 | 26.75% |
+| | `full_opt` vs `ck_only` | 22.90 | 0.8024 | 0.9710 | 8.61 | 247 | 26.78% |
+| | `ck_only` vs `vanilla_sdpa` | 23.81 | 0.8046 | 0.9766 | 7.99 | 241 | 25.14% |
+
+- **이미지 품질 핵심 발견**:
+  1. `vanilla_sdpa` 대비 이미지 변화의 주원인은 `--use-ck-attention`의 **INT8 SageAttention 양자화 오차**입니다(`ck_only vs vanilla_sdpa` 자체가 PSNR `17.8~27.7 dB`, Global SSIM `0.903~0.982`).
+  2. **SDXL / Anima v1.1 / Anima 2.9B / MOSS-Image 4개 모델 모두에서 `full_opt`가 `ck_only`보다 오히려 `vanilla_sdpa`(비양자화 원본)에 더 가깝습니다!** 특히 Anima v1.1에서는 `ck_only` 대비 `full_opt`가 `PSNR 17.84 → 22.52 dB`, `WinSSIM 0.7523 → 0.8780`, `MAE 14.97 → 8.09/255`로 원본 충실도가 크게 회복됩니다. 이는 본 확장의 **하이브리드 어텐션 분기**가 Cross-Attention(`Lk <= 512`)과 소형 시퀀스 어텐션을 INT8 SageAttention 대신 정밀한 FP16/BF16 FlashAttention-2 SDPA로 라우팅하기 때문입니다.
+  3. **Krea 2 Raw** 역시 `full_opt`와 `ck_only`의 원본 대비 차이가 `PSNR 22.99 vs 23.81 dB`, `Global SSIM 0.9715 vs 0.9766`으로 동등한 수준이며 전체 구도·색감·노출 분포(`mean 71.1 vs 71.3`)가 일치합니다.

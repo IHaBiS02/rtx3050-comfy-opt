@@ -66,9 +66,21 @@ rtx3050-comfy-opt/
 │   ├── sdxl_patch.py
 │   ├── vae_patch.py            # 2D VAE OOM 이력 기억 → 반복 고해상도 시 Tiled Decode 직행
 │   └── nodes.py
-├── scripts/                    # 벤치마크, 품질 비교, 17종 회귀 테스트(test_regressions.py)
-├── benchmarks/                 # Baseline 및 전체 A/B 실측 JSON
+├── scripts/                    # 벤치마크(bench_3way_e2e.py), 품질 비교, 17종 회귀 테스트(test_regressions.py)
+├── benchmarks/                 # Baseline, A/B 및 최종 3-way E2E 실측 JSON (final_3way_e2e.json)
 └── docs/
     ├── BENCHMARK_AND_OPTIMIZATION_REPORT.md
     └── IMPLEMENTATION_DETAILS.md
+```
+
+## 벤치마크 및 회귀 테스트 실행
+
+```bash
+# 3-way 풀 E2E 벤치마크 (vanilla_sdpa vs ck_only vs full_opt: 생성시간/RAM/VRAM/이미지 PSNR·SSIM)
+../ComfyUI/.venv/bin/python scripts/bench_3way_e2e.py --out-dir /tmp/bench_3way
+# 특정 모델만 선택 실행 예시
+../ComfyUI/.venv/bin/python scripts/bench_3way_e2e.py --models sdxl_animagine4,anima_29b_int8 --out-dir /tmp/bench_3way
+
+# 17종 회귀 테스트
+../ComfyUI/.venv/bin/python scripts/test_regressions.py
 ```
