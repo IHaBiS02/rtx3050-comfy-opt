@@ -65,6 +65,19 @@ def install() -> bool:
     orig_geglu_forward = attn_mod.GEGLU.forward
     orig_ca_forward = attn_mod.CrossAttention.forward
 
+    from .patch_guard import verify_targets
+
+    if not verify_targets(
+        "sdxl_patch",
+        {
+            "sdxl.GEGLU.forward": orig_geglu_forward,
+            "sdxl.CrossAttention.forward": orig_ca_forward,
+            "sdxl.UNetModel.forward": orig_unet_forward,
+        },
+        allow_unverified=config.ALLOW_UNVERIFIED_PATCHES,
+    ):
+        return False
+
     def fast_unet_forward(self, x, timesteps=None, context=None, y=None, control=None, transformer_options={}, **kwargs):
         if comfy.model_management.in_training or torch.is_grad_enabled() or not x.is_cuda:
             return orig_unet_forward(self, x, timesteps=timesteps, context=context, y=y, control=control, transformer_options=transformer_options, **kwargs)

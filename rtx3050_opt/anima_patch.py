@@ -75,6 +75,20 @@ def install() -> bool:
     orig_dit_forward = p2.MiniTrainDIT._forward
     orig_rope_forward = p2.VideoRopePosition3DEmb.forward
 
+    from .patch_guard import verify_targets
+
+    if not verify_targets(
+        "anima_patch",
+        {
+            "anima.Attention.compute_qkv": orig_compute_qkv,
+            "anima.Block.forward": orig_block_forward,
+            "anima.FinalLayer.forward": orig_final_forward,
+            "anima.MiniTrainDIT._forward": orig_dit_forward,
+        },
+        allow_unverified=config.ALLOW_UNVERIFIED_PATCHES,
+    ):
+        return False
+
     def anima_get_dynamic_vram_units(self):
         return list(self.diffusion_model.blocks), []
 

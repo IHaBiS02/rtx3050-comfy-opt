@@ -178,15 +178,19 @@
 
 ## 7. ComfyUI 확장 인터셉트 가능성 및 아키텍처 결론
 
-**결론: `ComfyUI/` 소스를 단 한 줄도 수정하지 않고, 외부 ComfyUI 확장(`--extra-model-paths-config`)만으로 런타임 연산 인터셉트 및 커널 융합이 완벽하게 가능합니다.**
+**결론: `ComfyUI/` 소스를 단 한 줄도 수정하지 않고, 표준 ComfyUI 커스텀 노드(`ComfyUI/custom_nodes/rtx3050-comfy-opt` 또는 ComfyUI-Manager 설치)만으로 런타임 연산 인터셉트 및 커널 융합이 완벽하게 가능합니다.**
 
-- **로드 메커니즘**: `ComfyUI/main.py`는 `--extra-model-paths-config`로 지정된 YAML의 `custom_nodes` 경로를 스캔해 임포트합니다.
+- **로드 메커니즘**: `ComfyUI/main.py`는 `custom_nodes` 디렉터리(및 `--extra-model-paths-config`로 추가 등록된 경로)를 스캔해 `prestartup_script.py`(torch 로드 전)와 `__init__.py`(노드 로드 시)를 자동 실행합니다.
+- **공개 배포 안전장치**:
+  - **하드웨어·CLI 자동 적응(`hw_detect.py`, `config.py`)**: 일반 실행 시에는 사용자 CLI를 건드리지 않고 무손실 기본값(`ANIMA_GELU_TANH=0`, `SDXL_CUDNN_BENCH=0`, 동적 `MAX_PINNED_MEMORY`)으로 동작하며, `--feature-flag rtx3050_opt` 지정 시 RTX 3050 Laptop(`gpu-unlock`) 풀스피드 프리셋이 활성화됩니다.
+  - **원본 함수 소스 해시 검증(`patch_guard.py`)**: 교체 대상 ComfyUI 메서드의 `inspect.getsource()` SHA-256 해시를 검증하여 upstream 업데이트로 시그니처나 동작이 바뀐 경우 조용히 덮어쓰지 않고 해당 패치만 안전하게 건너뜁니다.
 - **인터셉트 지점**:
-  1. `comfy.storage.fast_storage` & `comfy.model_management.MAX_PINNED_MEMORY`: 5.2 GiB Pinned 상한 + 대형 파일(`>= 7.2 GB`) btrfs NVMe `fast_disk` 자동 판별.
-  2. `comfy.ldm.cosmos.predict2.{Block, FinalLayer, Attention, torch_attention_op}`: Anima / Anima-2.9B 커널 융합 + Cross-Attn KV 캐시.
-  3. `comfy.ldm.krea2.model.{SingleStreamBlock, Attention, LastLayer}`: Krea2 커널 융합 + 네이티브 GQA.
-  4. `comfy.ldm.moss_image.model.{MOSSImage.rope, TextEmbedder.forward, situ}` & `comfy.ops.INPUT_ACT_EAGER["situ"]`: MOSS-Image 캐싱 및 Triton `situ` 융합.
-  5. `comfy.ldm.modules.diffusionmodules.openaimodel.UNetModel` & `comfy.ldm.modules.attention.{GEGLU, CrossAttention}`: SDXL 스코프 `fp16_acc`, Triton `GEGLU`, 하이브리드 어텐션, Cross-Attn KV 캐시.
+  1. `comfy.storage.fast_storage` & `comfy.model_management.MAX_PINNED_MEMORY`: 동적 Pinned 상한(`rtx3050_opt` 시 5.2 GiB) + btrfs/컨테이너 NVMe `fast_disk` 자동 판별.
+  2. `comfy.ldm.cosmos.predict2.{Block, FinalLayer, Attention, torch_attention_op, VideoRopePosition3DEmb}`: Anima / Anima-2.9B 커널 융합 + Cross-Attn KV/RoPE 캐시.
+  3. `comfy.ldm.krea2.model.{SingleStreamBlock, Attention, LastLayer, SingleStreamDiT}`: Krea2 커널 융합 + 네이티브 GQA + 텍스트/PE 캐시.
+  4. `comfy.ldm.moss_image.model.{Block, MOSSImage.rope, TextEmbedder.forward, situ}` & `comfy.ops.INPUT_ACT_EAGER["situ"]`: MOSS-Image 캐싱, Triton `situ` 융합 및 `proj["o"]` residual 퓨전.
+  5. `comfy.ldm.modules.diffusionmodules.openaimodel.UNetModel` & `comfy.ldm.modules.attention.{GEGLU, CrossAttention}`: SDXL 스코프 `fp16_acc`/benchmark, Triton `GEGLU`, 하이브리드 어텐션, Cross-Attn KV 캐시.
+  6. `comfy.sd.VAE.decode`: 2D VAE OOM 이력 기반 Tiled Decode 직행.
 - **안전성**: 학습 모드(`in_training`), 비-CUDA 텐서, `timestep_zero_index`, 커스텀 `attn1_patch` 등 예외 경로는 자동으로 ComfyUI 원본 메서드로 폴백합니다.
 
 ---

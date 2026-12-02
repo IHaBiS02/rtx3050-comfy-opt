@@ -52,6 +52,17 @@ def install() -> bool:
     orig_decode_tiled_owned = comfy.sd.VAE._decode_tiled_owned
     orig_get_free_memory = mp.ModelPatcher.get_free_memory
 
+    from .patch_guard import verify_targets
+
+    if not verify_targets(
+        "vae_patch",
+        {
+            "vae.VAE.decode": orig_decode,
+        },
+        allow_unverified=config.ALLOW_UNVERIFIED_PATCHES,
+    ):
+        return False
+
     def tracked_get_free_memory(self, device):
         val = orig_get_free_memory(self, device)
         if getattr(_TLS, "in_vae_decode", False) and self is getattr(_TLS, "active_patcher", None):

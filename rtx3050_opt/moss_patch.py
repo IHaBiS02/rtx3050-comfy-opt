@@ -52,6 +52,20 @@ def install() -> bool:
     orig_block_forward = mm_moss.Block.forward
     orig_moss_forward = mm_moss.MOSSImage._forward
 
+    from .patch_guard import verify_targets
+
+    if not verify_targets(
+        "moss_patch",
+        {
+            "moss.Block.forward": orig_block_forward,
+            "moss.TextEmbedder.forward": orig_te_forward,
+            "moss.MOSSImage.rope": orig_rope,
+            "moss.MOSSImage._forward": orig_moss_forward,
+        },
+        allow_unverified=config.ALLOW_UNVERIFIED_PATCHES,
+    ):
+        return False
+
     def fast_situ(hidden, gate):
         if comfy.model_management.in_training or torch.is_grad_enabled() or not config.MOSS_USE_TRITON:
             return orig_situ(hidden, gate)

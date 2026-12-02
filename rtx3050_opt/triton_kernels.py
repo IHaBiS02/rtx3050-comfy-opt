@@ -26,11 +26,17 @@ except Exception as e:  # pragma: no cover
     logger.warning("[rtx3050_comfy_opt] Triton unavailable (%s); falling back to PyTorch in-place ops.", e)
 
 
+_DISABLED_KERNELS: set[str] = set()
+
+
+def _is_kernel_enabled(kernel_name: str) -> bool:
+    return TRITON_AVAILABLE and kernel_name not in _DISABLED_KERNELS
+
+
 def _disable_triton_on_error(kernel_name: str, exc: Exception) -> None:
-    global TRITON_AVAILABLE
-    TRITON_AVAILABLE = False
+    _DISABLED_KERNELS.add(kernel_name)
     logger.warning(
-        "[rtx3050_comfy_opt] Triton JIT failed in %s (%s); disabling Triton kernels and falling back to PyTorch.",
+        "[rtx3050_comfy_opt] Triton JIT failed in %s (%s); disabling this kernel and falling back to PyTorch.",
         kernel_name, exc,
     )
 
@@ -149,7 +155,7 @@ def fused_silu_mul_inplace(gate: torch.Tensor, up: torch.Tensor, use_triton: boo
     """Computes `gate = silu(gate) * up` in-place in a single memory pass."""
     if (
         use_triton
-        and TRITON_AVAILABLE
+        and _is_kernel_enabled("fused_silu_mul_inplace")
         and gate.is_cuda
         and up.is_cuda
         and gate.is_contiguous()
@@ -178,7 +184,7 @@ def fused_sigmoid_mul_inplace(out: torch.Tensor, gate: torch.Tensor, use_triton:
     """
     if (
         use_triton
-        and TRITON_AVAILABLE
+        and _is_kernel_enabled("fused_sigmoid_mul_inplace")
         and out.is_cuda
         and gate.is_cuda
         and out.is_contiguous()
@@ -219,7 +225,7 @@ def fused_situ(hidden: torch.Tensor, gate: torch.Tensor, use_triton: bool = True
     """
     if (
         use_triton
-        and TRITON_AVAILABLE
+        and _is_kernel_enabled("fused_situ")
         and hidden.is_cuda
         and gate.is_cuda
         and hidden.is_contiguous()
@@ -243,7 +249,7 @@ def fused_situ_packed(x: torch.Tensor, use_triton: bool = True) -> torch.Tensor:
     """Computes `situ` on a packed `[..., 2*F]` tensor `[hidden | gate]` in a single pass."""
     if (
         use_triton
-        and TRITON_AVAILABLE
+        and _is_kernel_enabled("fused_situ_packed")
         and x.is_cuda
         and x.is_contiguous()
         and x.ndim >= 2
@@ -267,7 +273,7 @@ def fused_geglu_packed(x: torch.Tensor, use_triton: bool = True) -> torch.Tensor
     """Computes exact GEGLU `x_a * gelu(x_b)` on a packed `[..., 2*F]` tensor in one pass."""
     if (
         use_triton
-        and TRITON_AVAILABLE
+        and _is_kernel_enabled("fused_geglu_packed")
         and x.is_cuda
         and x.is_contiguous()
         and x.ndim >= 2

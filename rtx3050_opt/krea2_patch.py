@@ -78,6 +78,20 @@ def install() -> bool:
     orig_process_img = km.SingleStreamDiT.process_img
     orig_dit_forward = km.SingleStreamDiT._forward
 
+    from .patch_guard import verify_targets
+
+    if not verify_targets(
+        "krea2_patch",
+        {
+            "krea2.Attention.forward": orig_attn_forward,
+            "krea2.SingleStreamBlock.forward": orig_block_forward,
+            "krea2.LastLayer.forward": orig_last_forward,
+            "krea2.SingleStreamDiT._forward": orig_dit_forward,
+        },
+        allow_unverified=config.ALLOW_UNVERIFIED_PATCHES,
+    ):
+        return False
+
     def patched_attn_init(self, *args, **kwargs):
         orig_attn_init(self, *args, **kwargs)
         if config.USE_COMBINED_LINEAR:

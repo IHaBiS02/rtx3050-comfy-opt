@@ -135,7 +135,12 @@ import importlib.util, json, os, statistics, sys, time
 
 use_ck = os.environ["USE_CK"] == "1"
 enable_opt = os.environ["RTX3050_OPT_ENABLE"] == "1"
-sys.argv = ["main.py", "--use-ck-attention"] if use_ck else ["main.py"]
+argv = ["main.py"]
+if use_ck:
+    argv.append("--use-ck-attention")
+if enable_opt:
+    argv.extend(["--feature-flag", "rtx3050_opt"])
+sys.argv = argv
 sys.path.insert(0, os.environ["COMFY_DIR"])
 
 import numpy as np

@@ -23,6 +23,7 @@ Tests (on real CUDA GPU + real ComfyUI modules):
 """
 
 import io
+import json
 import os
 import sys
 import uuid
@@ -30,7 +31,7 @@ import subprocess
 import importlib.util
 from unittest.mock import patch
 
-sys.argv = ["main.py", "--use-ck-attention"]
+sys.argv = ["main.py", "--use-ck-attention", "--feature-flag", "rtx3050_opt"]
 OPT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
@@ -50,6 +51,8 @@ def _resolve_comfy_dir() -> str:
 COMFY_DIR = _resolve_comfy_dir()
 sys.path.insert(0, COMFY_DIR)
 
+import comfy.options
+comfy.options.enable_args_parsing()
 import torch
 import torch.nn as nn
 
@@ -376,6 +379,7 @@ def test_6_krea2_override_outpatch_and_pe_hit():
         assert torch.equal(saved[0][0], saved[0][1]), "attn1_output_patch tensor mutated in-place!"
 
     # Also verify autograd gradient reaches qnorm.scale and knorm.scale when torch.enable_grad() is active!
+    # Use differentiable SDPA override here because upstream comfy_kitchen.int8_attention is inference-only.
     attn = model.blocks[0].attn
     attn.qknorm.qnorm.scale.requires_grad_(True)
     attn.qknorm.knorm.scale.requires_grad_(True)
@@ -383,8 +387,9 @@ def test_6_krea2_override_outpatch_and_pe_hit():
     x_g = torch.randn(1, 16, 128, device=DEVICE, dtype=DTYPE, requires_grad=True)
     pos_g = torch.zeros(1, 16, 3, device=DEVICE, dtype=torch.float32)
     freqs_g = model.pe_embedder(pos_g)
+    sdpa_override = {"optimized_attention_override": lambda fn, *a, **kw: attn_mod.attention_pytorch(*a, **kw)}
     with torch.enable_grad():
-        out_g = attn(x_g, freqs=freqs_g)
+        out_g = attn(x_g, freqs=freqs_g, transformer_options=sdpa_override)
         out_g.float().sum().backward()
     assert attn.qknorm.qnorm.scale.grad is not None and attn.qknorm.qnorm.scale.grad.abs().sum().item() > 0
     assert attn.qknorm.knorm.scale.grad is not None and attn.qknorm.knorm.scale.grad.abs().sum().item() > 0
@@ -570,17 +575,19 @@ def test_11_triton_jit_failure_fallback():
         def __getitem__(self, grid):
             raise RuntimeError("simulated JIT error")
 
-    orig_avail = triton_kernels.TRITON_AVAILABLE
+    orig_disabled = set(triton_kernels._DISABLED_KERNELS)
     try:
         with patch.object(triton_kernels, "_silu_mul_inplace_kernel", _FailingKernel()):
             out_silu = triton_kernels.fused_silu_mul_inplace(x.clone(), g, use_triton=True)
-        assert triton_kernels.TRITON_AVAILABLE is False, "Triton should auto-disable after JIT failure"
+        assert "fused_silu_mul_inplace" in triton_kernels._DISABLED_KERNELS, "Failing Triton kernel should auto-disable"
+        assert triton_kernels._is_kernel_enabled("fused_geglu_packed"), "Unrelated Triton kernels must remain enabled!"
         out_geglu = triton_kernels.fused_geglu_packed(x, use_triton=True)
         assert torch.allclose(out_silu, ref_silu, atol=1e-3)
         assert torch.allclose(out_geglu, ref_geglu, atol=1e-3)
     finally:
-        triton_kernels.TRITON_AVAILABLE = orig_avail
-    print("[PASS] 11. Triton runtime JIT failure falls back cleanly to PyTorch with numerical parity")
+        triton_kernels._DISABLED_KERNELS.clear()
+        triton_kernels._DISABLED_KERNELS.update(orig_disabled)
+    print("[PASS] 11. Triton runtime JIT failure falls back per-kernel cleanly to PyTorch with numerical parity")
 
 
 def test_12_krea2_hooks_instance_patch_nonmutation_and_grad():
@@ -1592,6 +1599,164 @@ def test_17_vae_oom_memory_direct_tiling():
     print("[PASS] 17. 2D VAE single-load, invalid VAE, attn self-recover, load OOM, exact watermark & recovery verified")
 
 
+def test_18_public_safe_defaults_and_prestartup_cli_guard():
+    # Subprocess verification: prestartup must NEVER silently alter CLI args in generic mode,
+    # and MUST tune CLI args when `--feature-flag rtx3050_opt` is passed.
+    worker = r"""
+import importlib.util, json, os, sys
+sys.path.insert(0, os.environ["COMFY_DIR"])
+sys.argv = json.loads(os.environ["TEST_ARGV"])
+import comfy.options
+comfy.options.enable_args_parsing()
+from comfy.cli_args import PerformanceFeature, args
+
+sp = importlib.util.spec_from_file_location(
+    "_test_prestartup", os.path.join(os.environ["OPT_DIR"], "prestartup_script.py")
+)
+mod = importlib.util.module_from_spec(sp)
+sp.loader.exec_module(mod)
+
+# Verify torch was NOT imported by prestartup!
+assert "torch" not in sys.modules, "prestartup_script.py imported torch!"
+
+sp2 = importlib.util.spec_from_file_location(
+    "rtx3050_comfy_opt",
+    os.path.join(os.environ["OPT_DIR"], "__init__.py"),
+    submodule_search_locations=[os.environ["OPT_DIR"]],
+)
+ext = importlib.util.module_from_spec(sp2)
+sys.modules["rtx3050_comfy_opt"] = ext
+sp2.loader.exec_module(ext)
+from rtx3050_comfy_opt.rtx3050_opt import config
+
+print("RES:" + json.dumps({
+    "has_fp16_acc": PerformanceFeature.Fp16Accumulation in args.fast,
+    "use_ck": bool(args.use_ck_attention),
+    "profile": config.PROFILE_NAME,
+    "gelu_tanh": bool(config.ANIMA_GELU_TANH_FUSE),
+    "cudnn_bench": bool(config.SDXL_CUDNN_BENCHMARK),
+    "sdxl_fp16_acc": bool(config.SDXL_SCOPED_FP16_ACC),
+    "max_pinned_gb": config.MAX_PINNED_GB,
+}))
+"""
+    base_env = {k: v for k, v in os.environ.items() if not k.startswith("RTX3050_OPT_")}
+    base_env["COMFY_DIR"] = COMFY_DIR
+    base_env["OPT_DIR"] = OPT_DIR
+
+    def _run(argv):
+        env = dict(base_env, TEST_ARGV=json.dumps(argv))
+        p = subprocess.run([sys.executable, "-c", worker], env=env, capture_output=True, text=True)
+        assert p.returncode == 0, f"Subprocess failed for {argv}:\n{p.stderr}"
+        line = [l for l in p.stdout.splitlines() if l.startswith("RES:")][-1]
+        return json.loads(line[4:])
+
+    # 1) Plain generic launch: lossless defaults, no CLI mutation
+    r_plain = _run(["main.py"])
+    assert r_plain["profile"] == "generic"
+    assert r_plain["use_ck"] is False
+    assert r_plain["gelu_tanh"] is False
+    assert r_plain["cudnn_bench"] is False
+    assert r_plain["sdxl_fp16_acc"] is False
+
+    # 2) Generic launch with explicit `--fast fp16_accumulation`: prestartup must NOT strip it!
+    r_gen_fast = _run(["main.py", "--fast", "fp16_accumulation"])
+    assert r_gen_fast["profile"] == "generic"
+    assert r_gen_fast["has_fp16_acc"] is True, "Generic mode silently stripped --fast fp16_accumulation!"
+    assert r_gen_fast["use_ck"] is False, "Generic mode silently forced --use-ck-attention!"
+    assert r_gen_fast["gelu_tanh"] is True
+    assert r_gen_fast["sdxl_fp16_acc"] is True
+
+    # 3) RTX 3050 laptop preset via ComfyUI `--feature-flag rtx3050_opt`: strips fp16_acc, enables CK, full preset
+    r_laptop = _run(["main.py", "--fast", "fp16_accumulation", "--feature-flag", "rtx3050_opt"])
+    assert r_laptop["profile"] == "rtx3050_opt"
+    assert r_laptop["has_fp16_acc"] is False, "rtx3050_opt preset did not strip --fast fp16_accumulation!"
+    assert r_laptop["use_ck"] is True, "rtx3050_opt preset did not enable --use-ck-attention!"
+    assert r_laptop["gelu_tanh"] is True
+    assert r_laptop["cudnn_bench"] is True
+    assert r_laptop["sdxl_fp16_acc"] is True
+    assert r_laptop["max_pinned_gb"] == 5.2
+
+    # 4) `--deterministic` overrides fast/preset approximate knobs
+    r_det = _run(["main.py", "--feature-flag", "rtx3050_opt", "--deterministic"])
+    assert r_det["gelu_tanh"] is False and r_det["cudnn_bench"] is False and r_det["sdxl_fp16_acc"] is False
+    print("[PASS] 18. Public-safe defaults, zero-torch prestartup guard, and --feature-flag rtx3050_opt verified")
+
+
+def test_19_dynamic_ram_vram_scaling():
+    fn = config._compute_default_pinned_gb
+    # High VRAM (24GB) or High RAM (64GB) in generic mode -> untouched (-1.0)
+    assert fn(False, ram_gib=32.0, vram_gib=24.0, lowvram=False, disable_pinned=False) == -1.0
+    assert fn(False, ram_gib=64.0, vram_gib=4.0, lowvram=False, disable_pinned=False) == -1.0
+    assert fn(False, ram_gib=30.0, vram_gib=4.0, lowvram=False, disable_pinned=True) == -1.0
+    # Low VRAM (4GB) + moderate RAM -> proportional cap (~17.3% RAM)
+    assert fn(False, ram_gib=30.0, vram_gib=4.0, lowvram=False, disable_pinned=False) == 5.2
+    assert fn(False, ram_gib=16.0, vram_gib=4.0, lowvram=False, disable_pinned=False) == 2.8
+    # --lowvram even on 12GB VRAM with 30GB RAM -> proportional cap
+    assert fn(False, ram_gib=30.0, vram_gib=12.0, lowvram=True, disable_pinned=False) == 5.2
+    # rtx3050_opt preset on 30GB RAM -> exact 5.2 GiB
+    assert fn(True, ram_gib=30.0, vram_gib=4.0, lowvram=False, disable_pinned=False) == 5.2
+    print("[PASS] 19. Dynamic RAM/VRAM MAX_PINNED_GB scaling leaves high-end systems untouched & caps low-VRAM")
+
+
+def test_20_source_hash_guard():
+    from rtx3050_comfy_opt.rtx3050_opt import patch_guard
+
+    # Original ComfyUI 0.47.0 functions captured before extension install must match verified hashes
+    assert patch_guard.verify_targets(
+        "test_orig",
+        {
+            "anima.Block.forward": ORIG_P2_BLOCK,
+            "anima.FinalLayer.forward": ORIG_P2_FINAL,
+            "anima.MiniTrainDIT._forward": ORIG_P2_DIT,
+        },
+        allow_unverified=False,
+    ) is True
+
+    # Simulated upstream drift (different function source) must be cleanly rejected
+    def _mutated_block_forward(self, *a, **kw):
+        return None
+
+    assert patch_guard.verify_targets(
+        "test_drift",
+        {"anima.Block.forward": _mutated_block_forward},
+        allow_unverified=False,
+    ) is False
+
+    # Explicit override (`allow_unverified=True`) permits proceeding after logging a warning
+    assert patch_guard.verify_targets(
+        "test_drift_override",
+        {"anima.Block.forward": _mutated_block_forward},
+        allow_unverified=True,
+    ) is True
+    print("[PASS] 20. Upstream source-hash guard passes stock 0.47.0, blocks drifted methods, supports override")
+
+
+def test_21_cli_fast_disk_and_cpu_signals():
+    from types import SimpleNamespace
+    from rtx3050_comfy_opt.rtx3050_opt import hw_detect
+
+    fake_args = SimpleNamespace(
+        feature_flag=["rtx3050_opt=true", "rtx3050_allow_unverified"],
+        fast=set(),
+        deterministic=False,
+        cpu=True,
+        lowvram=True,
+        novram=False,
+        disable_pinned_memory=False,
+        fast_disk=False,
+        disable_fast_disk=True,
+        use_ck_attention=False,
+        use_sage_attention=False,
+    )
+    sig = hw_detect.get_cli_opt_signals(fake_args)
+    assert sig["rtx3050_profile"] is True
+    assert sig["allow_unverified"] is True
+    assert sig["cpu_mode"] is True
+    assert sig["lowvram"] is True
+    assert sig["disable_fast_disk"] is True
+    print("[PASS] 21. CLI option signal parser handles --feature-flag, --cpu, --lowvram, --disable-fast-disk")
+
+
 if __name__ == "__main__":
     test_1_anima_nonzero_dropout()
     test_2_anima_multiframe_video()
@@ -1610,4 +1775,8 @@ if __name__ == "__main__":
     test_15_anima_nonmutation_layernorm_hooks_and_preferred_attn()
     test_16_hooks_unavailable_safety_and_subprocess_clean_parity()
     test_17_vae_oom_memory_direct_tiling()
-    print("\nALL 17 REGRESSION TESTS PASSED!")
+    test_18_public_safe_defaults_and_prestartup_cli_guard()
+    test_19_dynamic_ram_vram_scaling()
+    test_20_source_hash_guard()
+    test_21_cli_fast_disk_and_cpu_signals()
+    print("\nALL 21 REGRESSION TESTS PASSED!")

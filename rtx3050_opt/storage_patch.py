@@ -78,9 +78,8 @@ def install() -> bool:
     import comfy.model_management as mm
     from . import config
 
-    # Cap pinned host memory budget (default 5.2 GiB on 30 GiB RAM) so medium models (SDXL 4.9GB,
-    # MOSS DiT 5.1GB) retain full 6.28 GB/s Pinned DMA while preventing giant models (Krea2 28GB)
-    # from locking 20+ GiB RAM and starving OS page cache / desktop apps.
+    # Dynamically cap pinned host memory budget on low-VRAM / moderate-RAM systems
+    # (config.MAX_PINNED_GB < 0 leaves ComfyUI's stock MAX_PINNED_MEMORY untouched).
     if config.MAX_PINNED_GB >= 0 and mm.MAX_PINNED_MEMORY > 0:
         cap_bytes = int(config.MAX_PINNED_GB * (1024 ** 3))
         if mm.MAX_PINNED_MEMORY > cap_bytes:
@@ -95,6 +94,11 @@ def install() -> bool:
         _INSTALLED = True
         return True
 
+    if config.DISABLE_STORAGE_FAST_DISK:
+        _INSTALLED = True
+        logger.info("[rtx3050_comfy_opt] Skipping btrfs/container fast_disk patch (--disable-fast-disk).")
+        return True
+
     import comfy.storage as cs
 
     orig_fast_storage = cs.fast_storage
@@ -104,14 +108,16 @@ def install() -> bool:
         res = orig_fast_storage(path)
         if res is not None:
             return res
+        if config.DISABLE_STORAGE_FAST_DISK:
+            return None
         try:
             real_path = os.path.realpath(path)
         except OSError:
             return None
         # Auto-enable btrfs/container NVMe fast_disk when:
-        #   - pinned memory is disabled, OR explicitly forced, OR
-        #   - file size >= FAST_DISK_MIN_GB (default 7.2 GB: Qwen3.5-9B, MOSS BF16, Krea2)
-        #     under capped pinned memory (leaving <= 7.1 GB SDXL checkpoints on fast Pinned DMA).
+        #   - pinned memory is disabled, OR explicitly forced (--fast-disk / env), OR
+        #   - file size >= FAST_DISK_MIN_GB under capped pinned memory (leaving smaller
+        #     checkpoints on fast Pinned DMA).
         allow_fast = mm.DISABLE_PINNED_MEMORY or config.FORCE_STORAGE_FAST_DISK
         if not allow_fast and mm.MAX_PINNED_MEMORY <= int(8 * (1024 ** 3)):
             try:
