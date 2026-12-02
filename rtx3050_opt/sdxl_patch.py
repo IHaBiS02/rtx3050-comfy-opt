@@ -24,6 +24,7 @@ Applies transparently to `comfy.ldm.modules.diffusionmodules.openaimodel.UNetMod
 
 from collections import OrderedDict
 import logging
+import threading
 import torch
 
 from . import config
@@ -37,6 +38,12 @@ from .triton_kernels import fused_geglu_packed
 
 logger = logging.getLogger("rtx3050_comfy_opt")
 _INSTALLED = False
+
+_FLAG_LOCK = threading.Lock()
+_CUDNN_DEPTH = 0
+_CUDNN_SAVED = None
+_FP16_ACC_DEPTH = 0
+_FP16_ACC_SAVED = None
 
 _MAX_KV_ENTRIES = 2
 _MAX_CTX_BYTES = 4 * 1024 * 1024        # 4 MiB input guard
@@ -94,30 +101,52 @@ def install() -> bool:
                 to["_rtx3050_ctx_id"] = ctx_id
                 to["_rtx3050_ctx_ref"] = context
 
-        # Scope BOTH cudnn.benchmark and allow_fp16_accumulation inside nested try/finally
-        # so even a failure while restoring allow_fp16_accumulation still restores cudnn.benchmark.
-        prev_cudnn = torch.backends.cudnn.benchmark
-        set_cudnn = config.SDXL_CUDNN_BENCHMARK and not prev_cudnn
-        prev_acc = getattr(torch.backends.cuda.matmul, "allow_fp16_accumulation", False)
-        set_acc = config.SDXL_SCOPED_FP16_ACC and x.dtype == torch.float16 and not prev_acc
-        did_cudnn = False
-        did_acc = False
+        # Thread-safe ref-counted scoping of cudnn.benchmark and allow_fp16_accumulation
+        # with nested try/finally so concurrent UNet forwards never clobber each other
+        # and an exception in either setter/restorer still restores the other flag.
+        global _CUDNN_DEPTH, _CUDNN_SAVED, _FP16_ACC_DEPTH, _FP16_ACC_SAVED
+        want_cudnn = config.SDXL_CUDNN_BENCHMARK
+        want_acc = config.SDXL_SCOPED_FP16_ACC and x.dtype == torch.float16
+        entered_cudnn = False
+        entered_acc = False
 
         try:
-            if set_cudnn:
-                torch.backends.cudnn.benchmark = True
-                did_cudnn = True
-            if set_acc:
-                torch.backends.cuda.matmul.allow_fp16_accumulation = True
-                did_acc = True
+            if want_cudnn:
+                with _FLAG_LOCK:
+                    if _CUDNN_DEPTH == 0:
+                        _CUDNN_SAVED = torch.backends.cudnn.benchmark
+                        if not _CUDNN_SAVED:
+                            torch.backends.cudnn.benchmark = True
+                    _CUDNN_DEPTH += 1
+                    entered_cudnn = True
+            if want_acc:
+                with _FLAG_LOCK:
+                    if _FP16_ACC_DEPTH == 0:
+                        _FP16_ACC_SAVED = getattr(torch.backends.cuda.matmul, "allow_fp16_accumulation", False)
+                        if not _FP16_ACC_SAVED:
+                            torch.backends.cuda.matmul.allow_fp16_accumulation = True
+                    _FP16_ACC_DEPTH += 1
+                    entered_acc = True
             return orig_unet_forward(self, x, timesteps=timesteps, context=context, y=y, control=control, transformer_options=to, **kwargs)
         finally:
             try:
-                if did_acc:
-                    torch.backends.cuda.matmul.allow_fp16_accumulation = prev_acc
+                if entered_acc:
+                    with _FLAG_LOCK:
+                        _FP16_ACC_DEPTH -= 1
+                        if _FP16_ACC_DEPTH == 0:
+                            saved_acc = _FP16_ACC_SAVED
+                            _FP16_ACC_SAVED = None
+                            if not saved_acc:
+                                torch.backends.cuda.matmul.allow_fp16_accumulation = saved_acc
             finally:
-                if did_cudnn:
-                    torch.backends.cudnn.benchmark = prev_cudnn
+                if entered_cudnn:
+                    with _FLAG_LOCK:
+                        _CUDNN_DEPTH -= 1
+                        if _CUDNN_DEPTH == 0:
+                            saved_cudnn = _CUDNN_SAVED
+                            _CUDNN_SAVED = None
+                            if not saved_cudnn:
+                                torch.backends.cudnn.benchmark = saved_cudnn
 
     def fast_geglu_forward(self, x):
         if comfy.model_management.in_training or torch.is_grad_enabled() or not config.SDXL_USE_TRITON or not x.is_cuda:

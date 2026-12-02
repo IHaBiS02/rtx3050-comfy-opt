@@ -38,6 +38,7 @@ _CACHE_ATTRS = (
     "_rtx3050_te_wsig",
     "_rtx3050_rope_cache",
     "_rtx3050_rope_bytes",
+    "_rtx3050_rope_emb_cache",
 )
 
 
@@ -110,6 +111,7 @@ def build_weight_signature(modules, patch_uuid=None) -> tuple | None:
             getattr(mod, "_forward_hooks", None)
             or getattr(mod, "_forward_pre_hooks", None)
             or ("forward" in mod.__dict__)
+            or (getattr(mod, "function", None) is not None)
         ):
             return None
         sig.append((id(mod), type(mod)))

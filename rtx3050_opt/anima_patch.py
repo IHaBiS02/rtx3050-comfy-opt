@@ -42,6 +42,8 @@ _MAX_CROSS_KV_ENTRIES = 2
 _MAX_CROSS_CTX_BYTES = 4 * 1024 * 1024
 # 40 blocks x (B=2, Lk=512, D=2048, BF16) K+V = 320 MiB; cap at 384 MiB and clear on offload.
 _MAX_KV_VRAM_BYTES = 384 * 1024 * 1024
+_MAX_ROPE_EMB_ENTRIES = 4
+_MAX_ROPE_EMB_BYTES = 8 * 1024 * 1024
 
 
 def install() -> bool:
@@ -70,6 +72,7 @@ def install() -> bool:
     orig_final_forward = p2.FinalLayer.forward
     orig_torch_attn_op = p2.torch_attention_op
     orig_dit_forward = p2.MiniTrainDIT._forward
+    orig_rope_forward = p2.VideoRopePosition3DEmb.forward
 
     def anima_get_dynamic_vram_units(self):
         return list(self.diffusion_model.blocks), []
@@ -350,15 +353,16 @@ def install() -> bool:
         if residual_dtype != compute_dtype:
             norm_x = norm_x.to(compute_dtype)
 
-        def _can_fuse_attn(attn_mod) -> bool:
+        def _can_fuse_attn(attn_mod, mod_module) -> bool:
             return (
-                type(attn_mod) is p2.Attention
+                (B == 1 or not _has_custom_forward(mod_module))
+                and type(attn_mod) is p2.Attention
                 and not _has_custom_forward(attn_mod)
                 and type(attn_mod).compute_attention is orig_compute_attention
                 and "compute_attention" not in attn_mod.__dict__
             )
 
-        if base_fuse_attn and _can_fuse_attn(self.self_attn):
+        if base_fuse_attn and _can_fuse_attn(self.self_attn, self.adaln_modulation_self_attn):
             x_flat = _run_attn_with_residual(
                 self.self_attn, norm_x, None, rope_emb_L_1_1_D, transformer_options,
                 x_flat, gate_sa[0].reshape(-1).to(residual_dtype),
@@ -384,7 +388,7 @@ def install() -> bool:
         if residual_dtype != compute_dtype:
             norm_x = norm_x.to(compute_dtype)
 
-        if base_fuse_attn and _can_fuse_attn(self.cross_attn):
+        if base_fuse_attn and _can_fuse_attn(self.cross_attn, self.adaln_modulation_cross_attn):
             x_flat = _run_attn_with_residual(
                 self.cross_attn, norm_x, crossattn_emb, rope_emb_L_1_1_D, transformer_options,
                 x_flat, gate_ca[0].reshape(-1).to(residual_dtype),
@@ -499,6 +503,8 @@ def install() -> bool:
             uniform_t = False
         elif x_B_T_H_W_D.shape[0] == 1:
             uniform_t = True
+        elif _has_custom_forward(self.t_embedder) or _has_custom_forward(self.t_embedding_norm):
+            uniform_t = False
         else:
             t_flat = timesteps_B_T.reshape(-1)
             uniform_t = bool((t_flat == t_flat[0]).all().item())
@@ -557,6 +563,49 @@ def install() -> bool:
         x_B_T_H_W_O = self.final_layer(x_B_T_H_W_D.to(crossattn_emb.dtype), t_embedding_B_T_D, adaln_lora_B_T_3D=adaln_lora_B_T_3D)
         return self.unpatchify(x_B_T_H_W_O)[:, :, :orig_shape[-3], :orig_shape[-2], :orig_shape[-1]]
 
+    def fast_rope_forward(self, x_B_T_H_W_C, fps=None, device=None):
+        if (
+            not config.ANIMA_CACHE_ROPE
+            or not is_patcher_hooks_installed()
+            or comfy.model_management.in_training
+            or torch.is_grad_enabled()
+            or type(self) is not p2.VideoRopePosition3DEmb
+            or _has_custom_forward(self)
+            or x_B_T_H_W_C.shape[1] != 1
+            or (fps is not None and getattr(self, "enable_fps_modulation", False))
+        ):
+            return orig_rope_forward(self, x_B_T_H_W_C, fps=fps, device=device)
+
+        _, T, H, W, _ = x_B_T_H_W_C.shape
+        dev_str = str(device if device is not None else x_B_T_H_W_C.device)
+        key = (
+            int(H), int(W), dev_str,
+            float(self.h_ntk_factor), float(self.w_ntk_factor), float(self.t_ntk_factor),
+            int(self.dim_spatial_range.shape[0]), int(self.dim_temporal_range.shape[0]),
+            bool(getattr(self, "enable_fps_modulation", False)),
+        )
+        cache = getattr(self, "_rtx3050_rope_emb_cache", None)
+        if cache is None:
+            cache = OrderedDict()
+            self._rtx3050_rope_emb_cache = cache
+
+        hit = cache.get(key)
+        if hit is not None:
+            cache.move_to_end(key)
+            return hit[0]
+
+        res = orig_rope_forward(self, x_B_T_H_W_C, fps=fps, device=device)
+        r_bytes = res.numel() * res.element_size()
+        if r_bytes <= _MAX_ROPE_EMB_BYTES:
+            res_det = res.detach()
+            cache[key] = (res_det, r_bytes)
+            total_bytes = sum(v[1] for v in cache.values())
+            while len(cache) > _MAX_ROPE_EMB_ENTRIES or total_bytes > _MAX_ROPE_EMB_BYTES:
+                _, evicted = cache.popitem(last=False)
+                total_bytes -= evicted[1]
+            return res_det
+        return res
+
     def patched_attn_init(self, *args, **kwargs):
         orig_attn_init(self, *args, **kwargs)
         self.attn_op = fast_torch_attention_op
@@ -569,14 +618,15 @@ def install() -> bool:
     p2.Block.forward = fast_block_forward
     p2.FinalLayer.forward = fast_final_forward
     p2.MiniTrainDIT._forward = fast_dit_forward
+    p2.VideoRopePosition3DEmb.forward = fast_rope_forward
     if config.USE_COMBINED_LINEAR:
         comfy.model_base.Anima.get_dynamic_vram__units = anima_get_dynamic_vram_units
         comfy.model_base.CosmosPredict2.get_dynamic_vram__units = anima_get_dynamic_vram_units
 
     _INSTALLED = True
     logger.info(
-        "[rtx3050_comfy_opt] Installed Anima/Cosmos-Predict2 patch (adaln=True, kv_cache=%s, hybrid_attn=%s, fuse_attn_res=%s, gelu_tanh=%s, combined_linear=%s).",
-        config.ANIMA_CACHE_CROSS_KV, config.ANIMA_HYBRID_ATTN, config.ANIMA_FUSE_RESIDUAL,
+        "[rtx3050_comfy_opt] Installed Anima/Cosmos-Predict2 patch (adaln=True, kv_cache=%s, rope_cache=%s, hybrid_attn=%s, fuse_attn_res=%s, gelu_tanh=%s, combined_linear=%s).",
+        config.ANIMA_CACHE_CROSS_KV, config.ANIMA_CACHE_ROPE, config.ANIMA_HYBRID_ATTN, config.ANIMA_FUSE_RESIDUAL,
         config.ANIMA_GELU_TANH_FUSE, config.USE_COMBINED_LINEAR,
     )
     return True

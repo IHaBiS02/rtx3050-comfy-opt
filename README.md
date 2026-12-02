@@ -64,8 +64,9 @@ rtx3050-comfy-opt/
 │   ├── krea2_patch.py
 │   ├── moss_patch.py
 │   ├── sdxl_patch.py
+│   ├── vae_patch.py            # 2D VAE OOM 이력 기억 → 반복 고해상도 시 Tiled Decode 직행
 │   └── nodes.py
-├── scripts/                    # 벤치마크, 품질 비교, 16종 회귀 테스트(test_regressions.py)
+├── scripts/                    # 벤치마크, 품질 비교, 17종 회귀 테스트(test_regressions.py)
 ├── benchmarks/                 # Baseline 및 전체 A/B 실측 JSON
 └── docs/
     ├── BENCHMARK_AND_OPTIMIZATION_REPORT.md

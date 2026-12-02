@@ -63,13 +63,17 @@ def install() -> bool:
         return fused_situ_packed(x, use_triton=True)
 
     def fast_block_forward(self, x, mod, pe, transformer_options={}, ref=None, ref_kv=None, kv_out=None, mask=None):
+        uniform_mod = (x.shape[0] == 1) or (
+            bool(transformer_options.get("_rtx3050_uniform_t", False))
+            and not transformer_options.get("patches_replace")
+        )
         if (
             not config.MOSS_FUSE_ATTN_RESIDUAL
             or ref is not None
+            or not uniform_mod
             or comfy.model_management.in_training
             or torch.is_grad_enabled()
             or not x.is_cuda
-            or x.shape[0] != 1
             or x.dtype not in (torch.float16, torch.bfloat16)
             or has_custom_forward(self.proj["o"])
             or has_custom_forward(self.norm1)
@@ -107,7 +111,9 @@ def install() -> bool:
             return orig_rope(self, h, w, text_len, device, transformer_options, ref_shapes, f_offset)
 
         ro = transformer_options.get("rope_options", {})
+        axes_dim = getattr(self, "rope_axes_dim", None)
         key = (
+            tuple(axes_dim) if axes_dim is not None else None,
             int(h), int(w), int(text_len), str(device),
             tuple((int(rh), int(rw)) for rh, rw in ref_shapes),
             int(f_offset),
@@ -216,6 +222,16 @@ def install() -> bool:
     ):
         to = transformer_options.copy()
         to["_rtx3050_patch_uuid"] = getattr(self, "_rtx3050_patch_uuid", None)
+        if not config.MOSS_FUSE_ATTN_RESIDUAL:
+            uniform_t = False
+        elif x.shape[0] == 1:
+            uniform_t = True
+        elif has_custom_forward(self.time_embedding) or has_custom_forward(self.shared_block_modulation):
+            uniform_t = False
+        else:
+            t_flat = timestep.reshape(-1)
+            uniform_t = bool((t_flat == t_flat[0]).all().item())
+        to["_rtx3050_uniform_t"] = uniform_t
         return orig_moss_forward(
             self, x, timestep, context,
             transformer_options=to,

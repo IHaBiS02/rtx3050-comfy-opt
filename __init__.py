@@ -62,6 +62,13 @@ def _install_all():
         except Exception as e:
             logger.warning("[rtx3050_comfy_opt] sdxl_patch failed: %s", e)
 
+    if config.PATCH_VAE:
+        try:
+            from .rtx3050_opt import vae_patch
+            vae_patch.install()
+        except Exception as e:
+            logger.warning("[rtx3050_comfy_opt] vae_patch failed: %s", e)
+
 
 _install_all()
 

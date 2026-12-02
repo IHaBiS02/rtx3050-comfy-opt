@@ -33,6 +33,7 @@ MAX_PINNED_GB = _env_float("RTX3050_OPT_MAX_PINNED_GB", 5.2)
 FAST_DISK_MIN_GB = _env_float("RTX3050_OPT_FAST_DISK_MIN_GB", 7.2)
 PATCH_ANIMA = _env_bool("RTX3050_OPT_ANIMA", True)
 ANIMA_CACHE_CROSS_KV = _env_bool("RTX3050_OPT_ANIMA_CACHE_KV", True)
+ANIMA_CACHE_ROPE = _env_bool("RTX3050_OPT_ANIMA_CACHE_ROPE", True)
 ANIMA_HYBRID_ATTN = _env_bool("RTX3050_OPT_ANIMA_HYBRID_ATTN", True)
 ANIMA_GELU_TANH_FUSE = _env_bool("RTX3050_OPT_ANIMA_GELU_TANH", True)
 PATCH_KREA2 = _env_bool("RTX3050_OPT_KREA2", True)
@@ -53,6 +54,7 @@ SDXL_HYBRID_ATTN = _env_bool("RTX3050_OPT_SDXL_HYBRID_ATTN", True)
 SDXL_CACHE_CROSS_KV = _env_bool("RTX3050_OPT_SDXL_CACHE_KV", True)
 SDXL_USE_TRITON = _env_bool("RTX3050_OPT_TRITON", True)
 SDXL_CUDNN_BENCHMARK = _env_bool("RTX3050_OPT_SDXL_CUDNN_BENCH", True)
+PATCH_VAE = _env_bool("RTX3050_OPT_VAE", True)
 # CombinedLinear + block-level prefetch pins 2 full blocks + 406MB combined SwiGLU output,
 # causing VBAR eviction stalls on 4GB VRAM (Krea2 76.5s -> 102.9s, GPU util 96.8% -> 80.5%).
 # Kept opt-in (default False) for higher-VRAM GPUs (>= 8GB).

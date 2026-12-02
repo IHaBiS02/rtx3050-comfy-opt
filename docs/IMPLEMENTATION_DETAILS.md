@@ -202,14 +202,30 @@
 
 ## 9. `rtx3050_opt/cache_utils.py` 및 제3자 코드 리뷰 반영 안전성 보강
 
-`scripts/test_regressions.py`의 16종 GPU 회귀 테스트(독립 서브프로세스 미적용 vs 적용 패리티 검증 포함)로 검증된 안정성·호환성 보강 사항입니다.
+`scripts/test_regressions.py`의 17종 GPU 회귀 테스트(독립 서브프로세스 미적용 vs 적용 전체 텐서 패리티 + `TorchFunctionMode` 실제 GEMM 감소 검증 포함)로 검증된 안정성·호환성 및 추가 최적화 사항입니다.
 
 1. **캐시 수명주기 & LoRA/훅 무효화 (`cache_utils.py`)**:
    - `ModelPatcher` / `ModelPatcherDynamic`의 `patch_model`, `partially_load`, `unpatch_model`, `partially_unload`, `patch_hooks`, `unpatch_hooks`, `restore_hook_patches`에 훅을 걸어 `patches_uuid` 변경(`LoRA A → B → A`) 및 동일 UUID 내 가중치 훅 전환(`.data.copy_`) 시 단조 증가하는 `_rtx3050_hook_gen` 갱신과 함께 캐시를 즉시 무효화하고, 전체·부분 오프로딩 시 모든 `_rtx3050_*` GPU 텐서를 해제합니다. 패처 훅 설치 실패 시에는 `build_weight_signature()`·`resolve_pass_ctx_id()`·PE/RoPE 캐시가 모두 비활성화되어 GPU 캐시 속성이 전혀 생성되지 않습니다.
-   - `weight_function` / `bias_function`에 ComfyUI `LowVramPatch`가 아닌 불투명한 제3자 동적 callable이 있거나, `torch.is_grad_enabled()`가 켜져 있거나, 캐시 대상 서브트리 내 어느 모듈에든 `_forward_hooks`/`_forward_pre_hooks` 또는 인스턴스 `.forward` 패치가 존재하면(`has_custom_forward`) 캐시를 자동 우회합니다. 또한 서명 키에 CUDA autocast 활성 여부와 dtype을 포함해 autocast 전환 시 정밀도 충돌을 방지합니다.
-   - 2-entry LRU를 **역순(`reversed`)**으로 탐색해 최근 사용 항목은 1회(2번째 항목은 최대 2회) `torch.equal`로 적중시키며, 모델별 VRAM 바이트 예산(Anima KV 384 MiB, SDXL KV 128 MiB [`BasicTransformerBlock.attn2` 및 `disable_self_attn=True`의 `attn1`만 집계], Krea2 Text 48 MiB, MOSS TE 16 MiB, PE/RoPE 16 MiB)을 적용합니다.
+   - `weight_function` / `bias_function`에 불투명한 제3자 동적 callable이 있거나, `torch.is_grad_enabled()`가 켜져 있거나, 캐시 대상 서브트리 내 어느 모듈에든 `_forward_hooks`/`_forward_pre_hooks`, 인스턴스 `.forward` 패치, 또는 사용자 지정 `ComfyAttention.function`이 존재하면 캐시를 자동 우회합니다. 또한 서명 키에 `(id(mod), type(mod))`와 CUDA autocast 활성 여부·dtype을 포함해 파라미터 없는 자식 모듈 교체(`nn.GELU` → `nn.SiLU`) 및 autocast 전환 시에도 stale 캐시를 원천 차단합니다.
+   - 2-entry LRU를 **역순(`reversed`)**으로 탐색해 최근 사용 항목은 1회(2번째 항목은 최대 2회) `torch.equal`로 적중시키며, 모델별 VRAM 바이트 예산(Anima KV 384 MiB, SDXL KV 128 MiB [`BasicTransformerBlock.attn2` 및 `disable_self_attn=True`의 `attn1`만 집계], Krea2 Text GPU 48 MiB, MOSS TE 16 MiB, PE/RoPE 16 MiB, Anima RoPE 8 MiB)을 적용합니다.
 2. **모델별 엣지 케이스 가드**:
-   - **Anima**: `output_dropout`이 `nn.Identity`가 아닌 경우(`dropout > 1e-4`)에도 out-of-place `torch.addcmul()`로 호출자 입력을 변조하지 않고 잔차를 보존하며, `emb_B_T_D.shape[1] != T`인 다중 프레임 비디오(`T > 1`)·`torch.is_grad_enabled()`·`LayerNorm` 훅/패치·`mlp.activation` 교체·`compute_attention` 오버라이드·서브모듈 forward 훅/인스턴스 패치 시 원본 경로로 안전하게 위임하고, 체크포인트 지정 `preferred_attention.function`이 설정된 경우 하이브리드 SDPA로 우회하지 않고 그대로 존중합니다.
-   - **Krea 2 / MOSS**: `optimized_attention_override` 존재 시 텍스트 캐시를 우회하고(Krea 2는 네이티브 GQA도 `repeat_interleave`로 폴백), Krea 2 `attn1_output_patch`·`optimized_attention_override`·사용자 지정 `preferred_attention.function` 반환 텐서와 첫 번째 블록 잔차는 out-of-place로 처리해 외부 버퍼·입력 텐서를 변조하지 않습니다. 또한 Krea 2 `self.process_img()` 오버라이드, `attn`/`qknorm`/`mlp`/`prenorm`/`postnorm`/`LastLayer.norm`/MOSS `proj["o"]`·위치 인수 `_forward` 시그니처 및 `torch.is_grad_enabled()` autograd를 모두 보존합니다.
-   - **SDXL**: `UNetModel.forward` / `CrossAttention.forward`에서 ComfyUI `SpatialTransformer`의 `list[Tensor]` per-depth `context` 입력과 `torch.is_grad_enabled()`(GEGLU·CrossAttention autograd)를 안전하게 처리하고, 체크포인트 지정 `preferred_attention.function`을 존중하며, `cudnn.benchmark`와 `allow_fp16_accumulation` setter를 중첩 `try/finally`로 복원합니다.
+   - **Anima**: `output_dropout`이 `nn.Identity`가 아닌 경우(`dropout > 1e-4`)에도 out-of-place `torch.addcmul()`로 호출자 입력을 변조하지 않고 잔차를 보존하며, `emb_B_T_D.shape[1] != T`인 다중 프레임 비디오(`T > 1`)·`torch.is_grad_enabled()`·`LayerNorm`/`adaln_modulation_*`/`t_embedder` 훅/패치·`mlp.activation` 교체·`Attention` 서브클래스/duck-type 교체·`compute_attention` 오버라이드 시 원본 경로로 안전하게 위임하고, 체크포인트 지정 `preferred_attention.function`을 존중합니다.
+   - **Krea 2 / MOSS**: `optimized_attention_override` 및 커스텀 `preferred_attention.function` 존재 시 텍스트 캐시를 우회하고(Krea 2는 네이티브 GQA를 끄고 `enable_gqa` 키워드 자체를 생략해 원본 시그니처와 일치), 반환 텐서와 첫 번째 블록 잔차는 out-of-place로 처리합니다. 또한 Krea 2 `self.process_img()` 오버라이드, `Attention`/`SwiGLU`/`RMSNorm`/`QKNorm`/`DoubleSharedModulation` 서브클래스·인스턴스 패치, PE/RoPE embedder 설정(`theta`, `axes_dim`, `rope_axes_dim`) 캐시 키 포함, MOSS 위치 인수 `_forward` 시그니처 및 `torch.is_grad_enabled()` autograd를 모두 보존합니다.
+   - **SDXL**: `UNetModel.forward` / `CrossAttention.forward`에서 `list[Tensor]` per-depth `context`와 `torch.is_grad_enabled()`(GEGLU·CrossAttention autograd)를 안전하게 처리하고, 체크포인트 지정 `preferred_attention.function`을 존중하며, `cudnn.benchmark`와 `allow_fp16_accumulation`은 스레드 안전 참조 카운트(`_FLAG_LOCK`) + 중첩 `try/finally`로 동시 forward 및 예외 상황에서도 누수 없이 복원합니다.
    - **`storage_patch` / `nodes` / `triton_kernels`**: 마운트 최장 prefix 매칭을 `/dev/` 필터링보다 먼저 수행해 NVMe 하위 NFS/FUSE 오판을 차단했고, `RTX3050RegionalCompile`은 `m.get_model_object()`로 분기별 기존 `object_patch`를 보존해 `(target_identity, mode, dynamic)` 단위로 캐시·적용하며, Triton 커널은 ROCm 비활성 및 런타임 JIT 실패 시 PyTorch 폴백을 제공합니다.
+
+---
+
+## 10. v3 추가 최적화 및 실기 검증 결과 (`RTX 3050 4GB`)
+
+1. **Krea 2 512토큰 CFG 하이브리드 CPU-키 텍스트 캐시 (`krea2_patch.py`)**:
+   - Krea 2의 12레이어 텍스트 입력(`12 × 2560 × 512 × 2B = 30 MiB/prompt`)을 GPU에 통째로 저장하면 CFG(`cond`+`uncond`) 2개 항목이 `68 MiB > 48 MiB`로 매 스텝 서로를 밀어내는 스래싱(적중률 0%)이 발생했습니다.
+   - `> 8 MiB` 대형 입력(최대 `128 MiB`)은 정확 비교 키를 호스트 RAM(CPU)에 미러링하고 GPU에는 `txtmlp` 출력(`~4 MiB` × 2 = `8 MiB`)만 보관하도록 변경한 결과, **Krea 2 Raw INT8 512토큰 CFG 실측**에서 `txtfusion` 호출 `8/8 → 2/8`(100% 적중), **`10.951 → 10.405 s/it` (`-0.546 s/it`, Baseline `12.101 s/it` 대비 `1.163×`, 28스텝 `-47.5초`)** 및 Peak VRAM **`-23 MiB`** 절감(`2589 → 2566 MiB`)을 달성했습니다.
+2. **2D VAE OOM 이력 기반 Tiled Decode 직행 (`vae_patch.py`, `RTX3050_OPT_VAE=1`)**:
+   - `comfy_decode_estimate_is_reliable`가 없는 2D VAE가 고해상도에서 full decode 중 CUDA OOM으로 tiled fallback을 탔을 때 `(model, shape, dtype, device)`별 가용 VRAM 워터마크를 기록해, 이후 동일 조건에서는 실패할 full decode + OOM 정리 비용을 생략하고 ComfyUI 기본 tiled decode로 직행합니다. 가용 VRAM이 `+64 MiB` 이상 회복되면 full decode를 자동 재시도합니다.
+3. **MOSS-Image CFG `B=2` `proj["o"]` 잔차 융합 (`moss_patch.py`)**:
+   - `timestep`이 배치 공통이고 `time_embedding`/`shared_block_modulation`이 미변조일 때 `B=2` CFG에서도 `proj["o"]` epilogue 잔차 융합을 적용합니다.
+4. **Anima 정지 이미지(`T=1`) `VideoRopePosition3DEmb` RoPE 표 캐시 (`anima_patch.py`, `RTX3050_OPT_ANIMA_CACHE_ROPE=1`)**:
+   - `T=1`, 기본 `VideoRopePosition3DEmb` 조건에서 `(H, W, device, ntk_factors, dims)` 키로 RoPE 표를 캐싱(최대 4개 / 8 MiB, 오프로드 시 자동 해제)해 매 스텝 `arange`/`outer`/`sin`/`cos` 재계산을 제거합니다.
+5. **서브블록 비동기 Prefetch 실기 검증 및 미채택 근거**:
+   - `CombinedLinear` 없이 Krea 2(`block`/`2stage`/`3stage`) 및 Anima 2.9B(`block`/`skip_kv`)에 서브블록 `model_prefetch`를 실측한 결과, Krea 2 Raw INT8은 `none 10.040 s/it` 대비 `10.068~10.096 s/it`(`+28~56 ms` 미세 역행), Anima 2.9B INT8은 `none 2.313 s/it` 대비 `2.305~2.307 s/it`(오차 범위 `~0.2%`)로 실익이 없음을 확인해 복잡도·회귀 방지를 위해 미채택(기존 기본 경로 유지)으로 확정했습니다.

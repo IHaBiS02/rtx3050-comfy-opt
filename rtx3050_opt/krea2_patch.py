@@ -30,8 +30,9 @@ logger = logging.getLogger("rtx3050_comfy_opt")
 _INSTALLED = False
 
 _MAX_TXT_ENTRIES = 2
-_MAX_TXT_INPUT_BYTES = 32 * 1024 * 1024
-_MAX_TXT_CACHE_BYTES = 48 * 1024 * 1024
+_MAX_TXT_INPUT_BYTES = 128 * 1024 * 1024     # Covers L=512 B=2 (60 MiB) & L=1024 B=1 (60 MiB)
+_TXT_GPU_KEY_LIMIT_BYTES = 8 * 1024 * 1024   # Inputs >8 MiB mirror key to CPU RAM (0 GPU key VRAM!)
+_MAX_TXT_CACHE_BYTES = 48 * 1024 * 1024      # GPU VRAM budget for text cache tensors
 _MAX_PE_ENTRIES = 4
 _MAX_PE_CACHE_BYTES = 16 * 1024 * 1024
 
@@ -122,25 +123,37 @@ def install() -> bool:
             self._rtx3050_txt_cache = cache
             self._rtx3050_txt_wsig = wsig
 
-        # Reverse-LRU: check most-recently-used entry first
-        for idx, (c_in, c_out, c_bytes) in reversed(list(cache.items())):
-            if (
-                c_in.shape == context.shape
-                and c_in.dtype == context.dtype
-                and c_in.device == context.device
-                and torch.equal(c_in, context)
-            ):
-                cache.move_to_end(idx)
-                return c_out
+        # Reverse-LRU: check most-recently-used entry first.
+        # Large inputs (>8 MiB, e.g. L=512 CFG 30-60 MiB) mirror their exact comparison key in CPU RAM
+        # so both cond+uncond outputs (~4 MiB each) fit in ~8 MiB GPU VRAM with zero cache thrashing!
+        ctx_dev_str = str(context.device)
+        ctx_cpu = None
+        for idx, (c_in, c_out, c_gpu_bytes, c_dev_str) in reversed(list(cache.items())):
+            if c_in.shape == context.shape and c_in.dtype == context.dtype and c_dev_str == ctx_dev_str:
+                if c_in.is_cuda:
+                    matched = torch.equal(c_in, context)
+                else:
+                    if ctx_cpu is None:
+                        ctx_cpu = context.detach().to("cpu")
+                    matched = torch.equal(c_in, ctx_cpu)
+                if matched:
+                    cache.move_to_end(idx)
+                    return c_out
 
         out = self.txtfusion(context, mask=None, transformer_options=transformer_options)
         out = self.txtmlp(out)
 
-        entry_bytes = in_bytes + out.numel() * out.element_size()
-        if entry_bytes <= _MAX_TXT_CACHE_BYTES:
+        out_bytes = out.numel() * out.element_size()
+        use_cpu_key = in_bytes > _TXT_GPU_KEY_LIMIT_BYTES
+        gpu_bytes = out_bytes if use_cpu_key else (in_bytes + out_bytes)
+        if gpu_bytes <= _MAX_TXT_CACHE_BYTES:
             seq = getattr(self, "_rtx3050_txt_seq", 0) + 1
             self._rtx3050_txt_seq = seq
-            cache[seq] = (context.detach().clone(), out.detach(), entry_bytes)
+            if use_cpu_key:
+                key_tensor = ctx_cpu if ctx_cpu is not None else context.detach().to("cpu")
+            else:
+                key_tensor = context.detach().clone()
+            cache[seq] = (key_tensor, out.detach(), gpu_bytes, ctx_dev_str)
             total_bytes = sum(v[2] for v in cache.values())
             while len(cache) > _MAX_TXT_ENTRIES or total_bytes > _MAX_TXT_CACHE_BYTES:
                 _, evicted = cache.popitem(last=False)
@@ -176,7 +189,7 @@ def install() -> bool:
         if (
             not has_attn1_patch
             and not torch.is_grad_enabled()
-            and (_attn_clean or not has_custom_forward(self.qknorm))
+            and (_attn_clean or (type(self.qknorm) is km.QKNorm and not has_custom_forward(self.qknorm)))
             and freqs is not None
             and q.is_cuda
             and q.dtype in (torch.float16, torch.bfloat16)
@@ -230,14 +243,16 @@ def install() -> bool:
 
         q_c, k_c, v_c = AttentionTensorContainer(q), AttentionTensorContainer(k), AttentionTensorContainer(v)
         del q, k, v
-        out = optimized_attention_masked(
-            q_c, k_c, v_c, self.heads,
-            mask=mask,
-            skip_reshape=True,
-            enable_gqa=use_gqa,
-            preferred_attention=self.comfy_attention,
-            transformer_options=transformer_options,
-        )
+        # Match upstream call signature when native GQA is not used (omit `enable_gqa` kwarg)
+        attn_kwargs = {
+            "mask": mask,
+            "skip_reshape": True,
+            "preferred_attention": self.comfy_attention,
+            "transformer_options": transformer_options,
+        }
+        if use_gqa:
+            attn_kwargs["enable_gqa"] = True
+        out = optimized_attention_masked(q_c, k_c, v_c, self.heads, **attn_kwargs)
         del q_c, k_c, v_c
 
         has_custom_attn = (
@@ -279,6 +294,8 @@ def install() -> bool:
             or timestep_zero_index is not None
             or not x.is_cuda
             or x.dtype not in (torch.float16, torch.bfloat16)
+            or type(self.prenorm) is not km.RMSNorm
+            or type(self.postnorm) is not km.RMSNorm
             or has_custom_forward(self.prenorm)
             or has_custom_forward(self.postnorm)
         ):
@@ -290,8 +307,13 @@ def install() -> bool:
 
         dtype = x.dtype
         prescale, preshift, pregate, postscale, postshift, postgate = self.mod(vec)
-        uniform_t = (x.shape[0] == 1) or bool(transformer_options.get("_rtx3050_uniform_t", False))
-        attn_unwrapped = not has_custom_forward(self.attn)
+        mod_clean = (type(self.mod) is km.DoubleSharedModulation) and not has_custom_forward(self.mod)
+        uniform_t = (x.shape[0] == 1) or (mod_clean and bool(transformer_options.get("_rtx3050_uniform_t", False)))
+        attn_unwrapped = (
+            type(self.attn) is km.Attention
+            and type(self.attn.qknorm) is km.QKNorm
+            and not has_custom_forward(self.attn)
+        )
         fuse_attn_res = config.KREA2_FUSE_RESIDUAL and uniform_t and attn_unwrapped
 
         # 1. Fused Pre-RMSNorm + AdaLN + Attention (wo K=4096 benefits from fused residual)
@@ -327,7 +349,7 @@ def install() -> bool:
         eff_postscale = pos_s + post_ns + pos_s * post_ns
         post = ck.rms_adaln(x, eff_postscale, postshift.to(dtype), eps=self.postnorm.eps)
 
-        mlp_unwrapped = not has_custom_forward(self.mlp)
+        mlp_unwrapped = (type(self.mlp) is km.SwiGLU) and not has_custom_forward(self.mlp)
         if not mlp_unwrapped:
             mlp_out = self.mlp(post)
             del post
@@ -363,6 +385,7 @@ def install() -> bool:
             or torch.is_grad_enabled()
             or not x.is_cuda
             or x.dtype not in (torch.float16, torch.bfloat16)
+            or type(self.norm) is not km.RMSNorm
             or has_custom_forward(self.norm)
         ):
             return orig_last_forward(self, x, tvec)
@@ -395,6 +418,8 @@ def install() -> bool:
             uniform_t = False
         elif bs == 1:
             uniform_t = True
+        elif has_custom_forward(self.tmlp) or has_custom_forward(self.tproj):
+            uniform_t = False
         else:
             t_flat = timesteps.reshape(-1)
             uniform_t = bool((t_flat == t_flat[0]).all().item())
@@ -475,7 +500,14 @@ def install() -> bool:
             and is_patcher_hooks_installed()
             and not has_custom_forward(self.pe_embedder)
         ):
-            pe_key = (int(bs), int(txtlen), int(h_), int(w_), tuple(ref_shapes), str(device))
+            pe_axes = getattr(self.pe_embedder, "axes_dim", None)
+            pe_key = (
+                id(self.pe_embedder),
+                type(self.pe_embedder),
+                getattr(self.pe_embedder, "theta", None),
+                tuple(pe_axes) if pe_axes is not None else None,
+                int(bs), int(txtlen), int(h_), int(w_), tuple(ref_shapes), str(device),
+            )
             pe_cache = getattr(self, "_rtx3050_pe_cache", None)
             if pe_cache is None:
                 pe_cache = OrderedDict()
