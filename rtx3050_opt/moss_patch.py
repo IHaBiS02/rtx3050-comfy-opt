@@ -16,6 +16,7 @@ Optimizations applied transparently without modifying ComfyUI source files:
 
 from collections import OrderedDict
 import logging
+import threading
 import torch
 
 from . import config
@@ -30,6 +31,18 @@ _MAX_TE_INPUT_BYTES = 4 * 1024 * 1024   # 4 MiB input guard (~512 tokens)
 _MAX_TE_CACHE_BYTES = 16 * 1024 * 1024  # 16 MiB total VRAM budget for TE cache
 _MAX_ROPE_ENTRIES = 4
 _MAX_ROPE_CACHE_BYTES = 16 * 1024 * 1024
+
+
+def _is_malloc_graph_active() -> bool:
+    try:
+        from comfy import model_prefetch
+    except ImportError:
+        return False
+
+    graphs = getattr(model_prefetch, "MALLOC_GRAPHS", None)
+    get_graph = getattr(graphs, "get", None)
+    graph = get_graph(threading.get_ident()) if callable(get_graph) else None
+    return bool(getattr(graph, "_comfy_active", False))
 
 
 def install() -> bool:
@@ -90,6 +103,8 @@ def install() -> bool:
             or torch.is_grad_enabled()
             or not x.is_cuda
             or x.dtype not in (torch.float16, torch.bfloat16)
+            # The compiler requires x to retain its storage across block scopes.
+            or _is_malloc_graph_active()
             or has_custom_forward(self.proj["o"])
             or has_custom_forward(self.norm1)
             or has_custom_forward(self.norm2)

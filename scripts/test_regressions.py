@@ -26,9 +26,11 @@ import io
 import json
 import os
 import sys
+import threading
 import uuid
 import subprocess
 import importlib.util
+from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.argv = ["main.py", "--use-ck-attention", "--feature-flag", "rtx3050_opt"]
@@ -1757,6 +1759,300 @@ def test_21_cli_fast_disk_and_cpu_signals():
     print("[PASS] 21. CLI option signal parser handles --feature-flag, --cpu, --lowvram, --disable-fast-disk")
 
 
+def test_22_snapref_moss_kv_offload_parity_and_lazy_hook():
+    import types
+    import weakref
+
+    from rtx3050_comfy_opt.rtx3050_opt import config, snapref_moss_patch
+
+    srm_dir = os.path.join(COMFY_DIR, "custom_nodes", "ComfyUI-SnapRef-Moss")
+    if not os.path.isdir(srm_dir):
+        print("[SKIP] 22. ComfyUI-SnapRef-Moss not installed locally")
+        return
+
+    assert snapref_moss_patch.install() is True
+    # Load ComfyUI-SnapRef-Moss under a fresh package name after install()
+    # to test the lazy ModelPatcher.add_wrapper_with_key trigger & bound-method rebind.
+    pkg_name = "_test_snapref_moss_lazy"
+    for k in [k for k in list(sys.modules) if k == pkg_name or k.startswith(pkg_name + ".")]:
+        sys.modules.pop(k, None)
+    pkg = types.ModuleType(pkg_name)
+    pkg.__path__ = [srm_dir]
+    sys.modules[pkg_name] = pkg
+    core_pkg = types.ModuleType(f"{pkg_name}.core")
+    core_pkg.__path__ = [os.path.join(srm_dir, "core")]
+    sys.modules[f"{pkg_name}.core"] = core_pkg
+
+    def _load_sub(subname):
+        path = os.path.join(srm_dir, "core", f"{subname}.py")
+        spec = importlib.util.spec_from_file_location(f"{pkg_name}.core.{subname}", path)
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = mod
+        spec.loader.exec_module(mod)
+        return mod
+
+    _load_sub("lora")
+    _load_sub("attn")
+    ad_mod = _load_sub("adapter")
+    rt_mod = _load_sub("runtime")
+
+    assert not getattr(rt_mod, "_rtx3050_offload_patched", False)
+
+    dev = torch.device("cuda:0")
+    layers, heads, head_dim, rank = 4, 4, 64, 4
+    dim = heads * head_dim
+
+    # Use a real Adapter and LoRA banks backed by small in-memory weights.
+    ad = object.__new__(ad_mod.Adapter)
+    ad.path = "<fake>"
+    ad.name = "fake_adapter"
+    ad.token = "fake_tok_22"
+    ad.layers, ad.heads, ad.dim, ad.scale = layers, heads, dim, 1.0
+    ad._device = None
+    ad.role = torch.randn(dim)
+    ad.lam = torch.rand(layers, heads) + 0.25
+    ad.read = {}
+    ad.draw = {}
+    L = sys.modules[f"{pkg_name}.core.lora"]
+    for i in range(layers):
+        for t in L.READ_TARGETS:
+            in_d = dim * 2 if t == "ffn_down" else dim
+            out_d = dim * 4 if t == "ffn_up_gate" else dim
+            ad.read[f"layers.{i}.{t}.A"] = torch.randn(rank, in_d, dtype=torch.bfloat16) * 0.05
+            ad.read[f"layers.{i}.{t}.B"] = torch.randn(out_d, rank, dtype=torch.bfloat16) * 0.05
+        for t in L.DRAW_TARGETS:
+            ad.draw[f"layers.{i}.{t}.A"] = torch.randn(rank, dim, dtype=torch.bfloat16) * 0.05
+            ad.draw[f"layers.{i}.{t}.B"] = torch.randn(dim, rank, dtype=torch.bfloat16) * 0.05
+
+    dm = _init_finite(mm_moss.MOSSImage(
+        dim=dim, ffn_dim=dim * 2, num_heads=heads, num_layers=layers,
+        text_dim=dim, latent_channels=4, fused_qkv=True, dtype=DTYPE, device=dev,
+        operations=comfy.ops.disable_weight_init,
+    ).eval())
+
+    class TestReader(rt_mod.Reader):
+        @property
+        def adapter(self):
+            return ad
+
+    def make_reader(keep, weight):
+        refs = [
+            rt_mod.Reference(torch.ones(1, 4, 4, 4), keep=keep),
+            rt_mod.Reference(torch.full((1, 4, 3, 5), 2.0), weight=weight),
+        ]
+        return TestReader(ad, refs, strength=0.8, uncond_scale=0.25)
+
+    reader = make_reader(None, 1.0)
+
+    class FakeModel(nn.Module):
+        def __init__(self, diffusion_model):
+            super().__init__()
+            self.diffusion_model = diffusion_model
+            self.current_weight_patches_uuid = None
+
+    fake_model = FakeModel(dm)
+    patcher = mp.ModelPatcher(fake_model, load_device=dev, offload_device=torch.device("cpu"))
+    with patch.object(ad_mod.Adapter, "device_bytes", None):
+        fallback = reader.patch(patcher)
+        registered = fallback.wrappers[rt_mod.WRAPPER_TYPE][rt_mod.WRAPPER_KEY][0]
+        assert registered.__func__ is rt_mod.Reader.wrapper
+        assert not getattr(rt_mod, "_rtx3050_offload_patched", False)
+
+    patched_mp = reader.patch(patcher)
+    assert rt_mod._rtx3050_offload_patched
+    registered = patched_mp.wrappers[rt_mod.WRAPPER_TYPE][rt_mod.WRAPPER_KEY][0]
+    assert registered.__func__ is rt_mod.Reader.wrapper
+
+    read_refs = []
+    encode_options = []
+    scratch = []
+
+    def observe_encode(block, args, kwargs):
+        to = args[3]
+        enc = to.get(rt_mod.ENC_KEY)
+        if enc is not None and config.SNAPREF_MOSS_OFFLOAD_KV:
+            assert isinstance(enc.bank, L.Bank) and enc.bank.targets == L.READ_TARGETS
+            read_refs.append(weakref.ref(enc.bank))
+            encode_options.append(to)
+            out = kwargs["kv_out"]
+            scratch.append((out.shape, out.data_ptr()))
+
+    seen_run = []
+
+    def execute(x, timestep, context, to, **kwargs):
+        seen_run.append(to[rt_mod.RUN_KEY])
+        return dm._forward(x, timestep, context, to, **kwargs)
+
+    execute.class_obj = dm
+    prev_offload = config.SNAPREF_MOSS_OFFLOAD_KV
+    hooks = [block.register_forward_pre_hook(observe_encode, with_kwargs=True) for block in dm.layers]
+    try:
+        with torch.inference_mode():
+            x = torch.randn(2, 4, 4, 4, device=dev, dtype=DTYPE)
+            ts = torch.full((2,), 0.5, device=dev)
+            contexts = {n: torch.randn(2, n, dim, device=dev, dtype=DTYPE) for n in (8, 37, 12)}
+            options = {"cond_or_uncond": [0, 1], "rope_options": {"scale_y": 1.25}}
+            keep_mask = torch.tensor([0, 2, 5, 7, 11, 15])
+            for keep, weight in ((None, 1.0), (None, 0.3), (keep_mask, 1.0), (keep_mask, 0.3)):
+                reader = make_reader(keep, weight)
+                config.SNAPREF_MOSS_OFFLOAD_KV = False
+                rt_mod.STORE.clear()
+                expected = {n: reader.wrapper(execute, x, ts, ctx, options) for n, ctx in contexts.items()}
+                assert all(torch.isfinite(out).all() for out in expected.values())
+                stock_cache = rt_mod.STORE.cache
+                assert stock_cache.kv.device == dev
+                stock_cache.rotate_to(0.0)
+                seen_run.clear()
+
+                config.SNAPREF_MOSS_OFFLOAD_KV = True
+                rt_mod.STORE.clear()
+                scratch.clear()
+                read_refs.clear()
+                encode_options.clear()
+                off_cache = reader.cache_for(dm, x, options)
+                assert off_cache.kv.device.type == "cpu"
+                assert off_cache.sizes == stock_cache.sizes == [16 if keep is None else keep.numel(), 15]
+                assert torch.equal(stock_cache.kv.cpu(), off_cache.kv)
+                assert len(scratch) == 2 * layers
+                for start, tokens in ((0, 16), (layers, 15)):
+                    assert len(set(scratch[start : start + layers])) == 1
+                    assert scratch[start][0] == (1, 2, tokens, dim)
+                assert read_refs and all(ref() is None for ref in read_refs)
+                assert all(rt_mod.ENC_KEY not in to for to in encode_options)
+                assert ad._device is None and ad.device_bytes == 0
+
+                for shift in (0.0, 37.0, 128.0, 0.0, 64.0):
+                    stock_cache.rotate_to(shift)
+                    off_cache.rotate_to(shift)
+                    for i in range(layers):
+                        for stock, offloaded in zip(stock_cache.keys_values(i), off_cache.keys_values(i)):
+                            assert offloaded.device == dev
+                            assert torch.equal(stock, offloaded), f"K/V mismatch at shift={shift}, layer={i}"
+                assert off_cache._f0 is None
+
+                def interleave(x, timestep, context, to, **kwargs):
+                    nested = reader.wrapper(execute, x, timestep, contexts[37], options)
+                    torch.testing.assert_close(nested, expected[37], rtol=0, atol=0)
+                    return execute(x, timestep, context, to, **kwargs)
+
+                interleave.class_obj = dm
+                actual = reader.wrapper(interleave, x, ts, contexts[8], options)
+                torch.testing.assert_close(actual, expected[8], rtol=0, atol=0)
+                actual = reader.wrapper(execute, x, ts, contexts[12], options)
+                torch.testing.assert_close(actual, expected[12], rtol=0, atol=0)
+                assert off_cache.f_shift == 64.0  # Calls did not change the legacy rotation state.
+                for run in seen_run:
+                    assert isinstance(run, rt_mod._Run)
+                    assert (run.bias is None) == (weight == 1.0)
+                    if run.bias is not None:
+                        assert run.bias.device == dev and run.bias.dtype == x.dtype
+                del run
+                assert ad._device is None
+                draw_ref = weakref.ref(seen_run[-1].draw)
+                draw_bytes = draw_ref().nbytes
+                seen_run.clear()
+                assert draw_bytes > 0 and ad.device_bytes == draw_bytes
+                assert draw_ref() is not None
+                ad.release()
+                assert ad.device_bytes == 0 and draw_ref() is None
+
+            with patch.object(dm, "preprocess_refs", wraps=dm.preprocess_refs) as preprocess:
+                fallback_cache = reader.encode(dm, dev, DTYPE, options)
+                assert preprocess.call_count == len(reader.refs)
+                assert fallback_cache.kv.device == dev
+                assert torch.equal(fallback_cache.kv.cpu(), off_cache.kv)
+    finally:
+        for hook in hooks:
+            hook.remove()
+        seen_run.clear()
+        ad.release()
+        rt_mod.STORE.clear()
+        config.SNAPREF_MOSS_OFFLOAD_KV = prev_offload
+        for k in [k for k in list(sys.modules) if k == pkg_name or k.startswith(pkg_name + ".")]:
+            sys.modules.pop(k, None)
+
+    print("[PASS] 22. SnapRef Moss real-model parity, independent call rotation, bank lifetimes and lazy hook")
+
+
+def test_23_moss_malloc_graph_inplace_safety():
+    import comfy.memory_management
+    import comfy.model_prefetch as prefetch
+
+    if not torch.cuda.is_available():
+        print("[SKIP] 23. MOSS block malloc graph test requires CUDA")
+        return
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    blk = _init_finite(mm_moss.Block(
+        dim=128, ffn_dim=128, num_heads=4, fused_qkv=True,
+        operations=comfy.ops.disable_weight_init,
+    ).to(device=device, dtype=DTYPE).eval())
+    x = torch.randn(1, 16, 128, device=device, dtype=DTYPE)
+    mod = [torch.randn(1, 1, 128, device=device, dtype=DTYPE) for _ in range(6)]
+    pe = torch.randn(1, 16, 1, 16, 2, 2, device=device, dtype=torch.float32)
+    thread_id = threading.get_ident()
+
+    def assert_inplace(out, block_input, data_ptr, storage_ptr):
+        assert out is block_input
+        assert out.data_ptr() == data_ptr
+        assert out.untyped_storage().data_ptr() == storage_ptr
+        assert not torch.equal(out, x), "MOSS block did not update x"
+
+    with torch.inference_mode(), patch.object(config, "MOSS_FUSE_ATTN_RESIDUAL", True):
+        for active in (True, False):
+            block_input = x.clone()
+            data_ptr = block_input.data_ptr()
+            storage_ptr = block_input.untyped_storage().data_ptr()
+            graph = SimpleNamespace(_comfy_active=active)
+            with patch.dict(prefetch.MALLOC_GRAPHS, {thread_id: graph}), patch.object(
+                comfy.ops, "linear_input_act", wraps=comfy.ops.linear_input_act,
+            ) as linear_input_act:
+                out = blk(block_input, mod, pe)
+            fused_calls = [
+                call for call in linear_input_act.call_args_list
+                if call.args[0] is blk.proj["o"]
+            ]
+            if active:
+                assert not fused_calls
+                assert_inplace(out, block_input, data_ptr, storage_ptr)
+            else:
+                assert len(fused_calls) == 1 and fused_calls[0].kwargs["residual"] is block_input
+                assert out.data_ptr() != data_ptr
+                assert out.untyped_storage().data_ptr() != storage_ptr
+                assert torch.equal(block_input, x)
+
+        print("[PASS] 23. MOSS active graph preserves x storage and inactive graph uses fusion")
+
+        try:
+            from comfy_aimdo import control
+        except ImportError:
+            print("[SKIP] 23. Real malloc graph requires comfy_aimdo")
+            return
+        if not (control.init() and (control.devctxs or control.init_devices([device.index]))):
+            print("[SKIP] 23. comfy_aimdo could not initialize a CUDA device")
+            return
+
+        block_input = x.clone()
+        data_ptr = block_input.data_ptr()
+        storage_ptr = block_input.untyped_storage().data_ptr()
+        breaks = prefetch.MALLOC_GRAPH_BREAKS
+        with patch.object(comfy.memory_management, "aimdo_enabled", True):
+            try:
+                prefetch.malloc_graph_begin(device)
+                graph = prefetch.MALLOC_GRAPHS[thread_id]
+                assert graph._comfy_active
+                assert not graph.iterate("block")
+                out = blk(block_input, mod, pe)
+                assert not graph.iterate()
+                prefetch.malloc_graph_end()
+                assert graph.rogue_count == 0
+                assert prefetch.MALLOC_GRAPH_BREAKS == breaks
+                assert_inplace(out, block_input, data_ptr, storage_ptr)
+            finally:
+                prefetch.cleanup_malloc_graph()
+        print("[PASS] 23. MOSS real comfy_aimdo block scope completes without rogues")
+
+
 if __name__ == "__main__":
     test_1_anima_nonzero_dropout()
     test_2_anima_multiframe_video()
@@ -1779,4 +2075,6 @@ if __name__ == "__main__":
     test_19_dynamic_ram_vram_scaling()
     test_20_source_hash_guard()
     test_21_cli_fast_disk_and_cpu_signals()
-    print("\nALL 21 REGRESSION TESTS PASSED!")
+    test_22_snapref_moss_kv_offload_parity_and_lazy_hook()
+    test_23_moss_malloc_graph_inplace_safety()
+    print("\nALL AVAILABLE REGRESSION TESTS PASSED!")

@@ -83,6 +83,7 @@ def refresh(cli_args=None) -> None:
     global KREA2_NATIVE_GQA, KREA2_FUSE_RESIDUAL
     global PATCH_MOSS, MOSS_CACHE_TEXT_EMBEDDER, MOSS_CACHE_ROPE
     global MOSS_FUSE_ATTN_RESIDUAL, MOSS_USE_TRITON
+    global PATCH_SNAPREF_MOSS, SNAPREF_MOSS_OFFLOAD_KV
     global PATCH_SDXL, SDXL_SCOPED_FP16_ACC, SDXL_HYBRID_ATTN, SDXL_CACHE_CROSS_KV
     global SDXL_USE_TRITON, SDXL_CUDNN_BENCHMARK, PATCH_VAE, USE_COMBINED_LINEAR
 
@@ -147,6 +148,18 @@ def refresh(cli_args=None) -> None:
     MOSS_CACHE_ROPE = _env_bool("RTX3050_OPT_MOSS_CACHE_ROPE", True)
     MOSS_FUSE_ATTN_RESIDUAL = _env_bool("RTX3050_OPT_MOSS_FUSE_RESIDUAL", True)
     MOSS_USE_TRITON = _env_bool("RTX3050_OPT_TRITON", True)
+
+    vram_gib = CUDA_INFO["vram_gib"]
+    default_snapref_moss_offload = bool(
+        RTX3050_PROFILE
+        or CLI_SIGNALS["lowvram"]
+        or (vram_gib is not None and vram_gib < 8.0)
+    )
+    PATCH_SNAPREF_MOSS = _env_bool("RTX3050_OPT_SNAPREF_MOSS", True)
+    SNAPREF_MOSS_OFFLOAD_KV = _env_bool(
+        "RTX3050_OPT_SNAPREF_MOSS_OFFLOAD_KV",
+        default_snapref_moss_offload,
+    )
 
     PATCH_SDXL = _env_bool("RTX3050_OPT_SDXL", True)
     SDXL_SCOPED_FP16_ACC = _env_bool("RTX3050_OPT_SDXL_FP16_ACC", default_sdxl_fp16_acc)
