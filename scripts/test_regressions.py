@@ -1701,7 +1701,7 @@ def test_19_dynamic_ram_vram_scaling():
 
 
 def test_20_source_hash_guard():
-    from rtx3050_comfy_opt.rtx3050_opt import patch_guard
+    from rtx3050_comfy_opt.rtx3050_opt import patch_guard, snapref_anima_patch, snapref_moss_patch
 
     # Original ComfyUI 0.47.0 functions captured before extension install must match verified hashes
     assert patch_guard.verify_targets(
@@ -1730,7 +1730,84 @@ def test_20_source_hash_guard():
         {"anima.Block.forward": _mutated_block_forward},
         allow_unverified=True,
     ) is True
-    print("[PASS] 20. Upstream source-hash guard passes stock 0.47.0, blocks drifted methods, supports override")
+    def mutated_source(*args, **kwargs):
+        return None
+
+    cpu = torch.device("cpu")
+    snapref_moss_patch.install()
+    snapref_anima_patch.install()
+
+    for node in ("ComfyUI-SnapRef-Moss", "snapref"):
+        node_path = os.path.join(COMFY_DIR, "custom_nodes", node)
+        if not os.path.isdir(node_path):
+            print(f"[SKIP] 20. {node} is not installed")
+            continue
+
+        moss = node == "ComfyUI-SnapRef-Moss"
+        drift_cases = (None, "encode", "preprocess_refs") if moss else (None, "read", "_move_kv")
+        for drift in drift_cases:
+            pkg_name = f"_test_snapref_hash_{uuid.uuid4().hex}"
+            release_hooks = {
+                name: getattr(comfy.model_management, name) for name in ("unload_all_models", "soft_empty_cache")
+            }
+            try:
+                spec = importlib.util.spec_from_file_location(
+                    pkg_name, os.path.join(node_path, "__init__.py"), submodule_search_locations=[node_path],
+                )
+                pkg = importlib.util.module_from_spec(spec)
+                sys.modules[pkg_name] = pkg
+                model = nn.Module()
+                model.diffusion_model = SimpleNamespace(layers=[])
+                patcher = mp.ModelPatcher(model, cpu, cpu)
+                if moss:
+                    runtime = importlib.import_module(f"{pkg_name}.core.runtime")
+                    reader = runtime.Reader(SimpleNamespace(path="<unused>"), [])
+                    original_wrapper = reader.wrapper
+                    owner = mm_moss.MOSSImage if drift == "preprocess_refs" else runtime.Reader
+                    name = drift or "encode"
+                    marker = "_rtx3050_offload_patched"
+
+                    def register():
+                        registered = reader.patch(patcher)
+                        return registered.get_wrappers(runtime.WRAPPER_TYPE, runtime.WRAPPER_KEY)[0]
+                else:
+                    spec.loader.exec_module(pkg)
+                    runtime = pkg
+                    factory = snapref_anima_patch._closure(pkg._mix_apply)["make_wrappers"]
+                    original_wrapper, _ = factory(None, [], (torch.zeros(1, 1, 1), {}), [], [], 0.0)
+                    owner = pkg if drift == "_move_kv" else pkg._mix_attention
+                    name = drift or "read"
+                    marker = snapref_anima_patch._MARKER
+
+                    def register():
+                        kind = comfy.patcher_extension.WrappersMP.DIFFUSION_MODEL
+                        patcher.remove_wrappers_with_key(kind, pkg.WRAPPER_KEY)
+                        patcher.add_wrapper_with_key(kind, pkg.WRAPPER_KEY, original_wrapper)
+                        return patcher.get_wrappers(kind, pkg.WRAPPER_KEY)[0]
+
+                original_target = getattr(owner, name)
+                # Restore the target on exit only for fixtures with injected drift.
+                if drift:
+                    with patch.object(owner, name, mutated_source):
+                        with patch.object(config, "ALLOW_UNVERIFIED_PATCHES", False):
+                            assert register() == original_wrapper
+                            assert not hasattr(runtime, marker)
+                        with patch.object(config, "ALLOW_UNVERIFIED_PATCHES", True):
+                            assert register() != original_wrapper
+                            assert hasattr(runtime, marker)
+                else:
+                    with patch.object(config, "ALLOW_UNVERIFIED_PATCHES", False):
+                        assert register() != original_wrapper
+                        assert hasattr(runtime, marker)
+                        assert getattr(owner, name) is not original_target
+            finally:
+                for name, original in release_hooks.items():
+                    setattr(comfy.model_management, name, original)
+                for name in list(sys.modules):
+                    if name == pkg_name or name.startswith(pkg_name + "."):
+                        sys.modules.pop(name)
+
+    print("[PASS] 20. Stock ComfyUI and SnapRef hashes, drift rejection and explicit override")
 
 
 def test_21_cli_fast_disk_and_cpu_signals():

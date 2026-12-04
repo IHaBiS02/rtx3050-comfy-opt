@@ -13,7 +13,7 @@ from types import CodeType, FunctionType, SimpleNamespace
 import torch
 import torch.nn.functional as F
 
-from . import config
+from . import config, patch_guard
 
 logger = logging.getLogger("rtx3050_comfy_opt")
 _MARKER = "_rtx3050_snapref_anima_patched"
@@ -424,13 +424,15 @@ def _patch_runtime(core):
     if _MARKER in core:
         return core[_MARKER]
 
-    methods = ("_make_wrapper", "_concat_kv", "_reference_context", "_encode_reference", "_set_attn_state",
-               "_move_kv", "_model_token", "_adapter_block_map", "_lse_attention", "_masked_attention",
-               "_weighted_attention", "_rows_attention")
+    patched_functions = (
+        "_make_wrapper", "_reference_context", "_encode_reference", "_set_attn_state",
+        "_concat_kv", "_move_kv", "_weighted_attention", "_rows_attention",
+    )
+    helpers = ("_model_token", "_adapter_block_map", "_lse_attention", "_masked_attention")
     adapter = core.get("_Adapter")
     if (not isinstance(adapter, type)
             or not all(callable(getattr(adapter, name, None)) for name in ("install", "cast", "branches_for"))
-            or not all(callable(core.get(name)) for name in methods)
+            or not all(callable(core.get(name)) for name in (*patched_functions, *helpers))
             or not all(isinstance(core.get(name), dict) for name in ("_STATE", "_IDLE"))
             or not isinstance(core.get("NO_REF_KEY"), str)):
         return None
@@ -455,8 +457,21 @@ def _patch_runtime(core):
     original_mix_read = mix_attention.get("read")
     mix_first_block = _namespace(core.get("_mix_rules")).get("first_block")
     mix_globals = _namespace(core.get("_mix"))
-    if (not all(callable(fn) for fn in (original_mix_read, mix_first_block, mix_globals.get("make_engine")))
+    mix_engine = mix_globals.get("make_engine")
+    if (not all(callable(fn) for fn in (original_mix_read, mix_first_block, mix_engine))
             or not all(is_dataclass(mix_attention.get(name)) for name in ("Group", "RowClass"))):
+        return None
+
+    if not patch_guard.verify_targets(
+        "SnapRef Anima",
+        {
+            **{f"snapref_anima.{name}": core[name] for name in patched_functions},
+            "snapref_anima._Adapter.install": adapter.install,
+            "snapref_anima.mix.make_engine": mix_engine,
+            "snapref_anima.mix_attention.read": original_mix_read,
+        },
+        allow_unverified=config.ALLOW_UNVERIFIED_PATCHES,
+    ):
         return None
 
     original_context = core["_reference_context"]

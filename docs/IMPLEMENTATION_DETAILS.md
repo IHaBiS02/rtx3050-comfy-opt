@@ -238,6 +238,7 @@
 ### 인터셉트 지점
 
 - `sys.modules`에서 로드된 SnapRef Moss 런타임을 탐색합니다. 나중에 로드되면 `ModelPatcher.add_wrapper_with_key`의 `key="snapref_moss"` 등록 시 패치를 설치해 바인딩된 `Reader.wrapper`를 교체합니다.
+- `patch_guard.py`는 설치 전에 SnapRef-Moss-PRE1 런타임과 어댑터, ComfyUI의 `MOSSImage.preprocess_refs`, snapref-v2s PRE1+Mix의 Anima 코어와 Mix 대상 소스를 SHA-256으로 검증합니다. 해시가 달라지면 경고를 남기고 해당 패치를 건너뜁니다. `RTX3050_OPT_ALLOW_UNVERIFIED=1` 또는 `--feature-flag rtx3050_allow_unverified`로 재정의할 수 있습니다.
 
 ### 원인 & 이렇게 구현한 이유
 

@@ -12,7 +12,7 @@ from types import ModuleType
 
 import torch
 
-from . import config
+from . import config, patch_guard
 
 logger = logging.getLogger("rtx3050_comfy_opt")
 _INSTALLED = False
@@ -73,6 +73,27 @@ def _install_runtime_patch(rt_mod) -> bool:
         or not L.READ_TARGETS or not L.DRAW_TARGETS
     ):
         logger.warning("Unexpected SnapRef Moss API. Offload patch skipped.")
+        return False
+
+    from comfy.ldm.moss_image.model import MOSSImage
+
+    stock_preprocess = getattr(MOSSImage, "preprocess_refs", None)
+    if not patch_guard.verify_targets(
+        "SnapRef Moss",
+        {
+            "snapref_moss.RefCache.rotate_to": orig_rotate_to,
+            "snapref_moss.RefCache.keys_values": orig_keys_values,
+            "snapref_moss.RefCache._halves": getattr(RefCache, "_halves", None),
+            "snapref_moss.Reader.encode": orig_encode,
+            "snapref_moss.Reader.wrapper": orig_wrapper,
+            "snapref_moss.Adapter.on": Adapter.on,
+            "snapref_moss.Adapter.release": orig_ad_release,
+            "snapref_moss.Adapter.device_bytes.fget": orig_ad_device_bytes.fget,
+            "snapref_moss.attn.rotate_pairs": ns["A"].rotate_pairs,
+            "moss.MOSSImage.preprocess_refs": stock_preprocess,
+        },
+        allow_unverified=config.ALLOW_UNVERIFIED_PATCHES,
+    ):
         return False
 
     def _get_draw_bank(ad, device, dtype):
@@ -148,7 +169,7 @@ def _install_runtime_patch(rt_mod) -> bool:
 
         try:
             import comfy.model_prefetch as prefetch
-            from comfy.ldm.moss_image.model import MOSSImage, timestep_embedding
+            from comfy.ldm.moss_image.model import timestep_embedding
         except ImportError:
             return orig_encode(self, dm, device, dtype, transformer_options)
 
@@ -157,7 +178,7 @@ def _install_runtime_patch(rt_mod) -> bool:
         blocks = getattr(dm, "layers", None)
         if (
             not callable(preprocess)
-            or getattr(preprocess, "__func__", None) is not getattr(MOSSImage, "preprocess_refs", None)
+            or getattr(preprocess, "__func__", None) is not stock_preprocess
             or not isinstance(blocks, (torch.nn.ModuleList, list, tuple))
             or not blocks or not self.refs
             or not all(callable(fn) for fn in (
