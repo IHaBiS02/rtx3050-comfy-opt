@@ -159,7 +159,8 @@
 4. **Triton `fused_situ` 패치 (`RTX3050_OPT_TRITON=1`)**:
    - `TextBlock`과 비양자화 BF16/FP16 MOSS 체크포인트의 `situ`를 `fused_situ` / `fused_situ_packed`로 교체해 `6.71×` 가속(BF16 모델 기준 패스당 `-467 ms`).
 5. **선택적 `proj["o"]` 잔차 에필로그 융합 (`RTX3050_OPT_MOSS_FUSE_RESIDUAL=1`)**:
-   - `proj["o"]` (`K=3072`) 단독으로 `linear_input_act(..., residual=x, residual_scale=mod[2])`를 적용하면 `malloc_graph` 영역에서도 그래프 깨짐 없이 소폭 가속(`+0.50 ms/블록`, 전체 `4.654 → 4.643 s/it`)됩니다.
+   - `proj["o"]` (`K=3072`)는 조건 충족 시 `linear_input_act(..., residual=x, residual_scale=mod[2])`로 잔차를 융합합니다.
+   - **`malloc_graph` 기록 가드** — `comfy.model_prefetch.MALLOC_GRAPHS`에서 현재 스레드의 그래프가 `_comfy_active`이면 원본 블록 경로로 폴백해 `MOSSImage._forward`가 요구하는 `x`의 in-place 갱신과 스토리지를 보존합니다. SnapRef Moss / SLG 혼용 시 out-of-place 융합으로 발생하던 `Comfy model compiler graph breaks: 1, rogues: 2` 및 `RuntimeError: aimdo memory compile error`를 방지합니다.
    - 반면 `ffn_down` (`K=8192`)에 잔차 에필로그를 얹으면 split-K GEMM 이탈(`-0.98 ms/블록`)이 발생하므로 `ffn_down`은 ComfyUI의 in-place `addcmul_`를 유지합니다.
 6. **기각된 실험 — 기타 MOSS `Block` 내부 커널 변경**:
    - `ck.int8_linear_rms_modulated` + `shift @ W^T`: `convrot=True` 경로에서 `7.8 ms → 50.0 ms`로 급락해 기각.
@@ -169,7 +170,7 @@
 
 ## 7. `rtx3050_opt/nodes.py` 및 `config.py`, `__init__.py`
 
-- **`__init__.py`**: 각 패치(`storage_patch`, `anima_patch`, `krea2_patch`, `moss_patch`)를 개별 `try/except`로 격리 로드해, 향후 ComfyUI 업데이트로 특정 모델 모듈 구조가 바뀌더라도 나머지 패치와 ComfyUI 부팅에 영향이 없도록 했습니다.
+- **`__init__.py`**: 각 패치(`storage_patch`, `anima_patch`, `krea2_patch`, `moss_patch`, `snapref_moss_patch`, `snapref_anima_patch` 등)를 개별 `try/except`로 격리 로드해, 향후 ComfyUI 업데이트로 특정 모델 모듈 구조가 바뀌더라도 나머지 패치와 ComfyUI 부팅에 영향이 없도록 했습니다.
 - **`config.py`**: 모든 패치와 세부 커널을 `RTX3050_OPT_*` 환경 변수로 즉시 켜고 끌 수 있도록 중앙 관리합니다.
 - **`nodes.py` (`RTX3050RegionalCompile`)**: ComfyUI 기본 `TorchCompileModel`은 `disable_dynamic=True`를 강제해 4 GB VRAM에서 OOM/5× 속도 저하(`208.6s`)를 일으키고 `--use-ck-attention`과 충돌합니다. 따라서 기본 자동 컴파일은 채택하지 않고, 필요 시 블록 단위로만 컴파일할 수 있는 선택형 노드로만 제공합니다.
 
@@ -224,8 +225,46 @@
 2. **2D VAE OOM 이력 기반 Tiled Decode 직행 (`vae_patch.py`, `RTX3050_OPT_VAE=1`)**:
    - `comfy_decode_estimate_is_reliable`가 없는 2D VAE가 고해상도에서 full decode 중 CUDA OOM으로 tiled fallback을 탔을 때 `(model, shape, dtype, device)`별 가용 VRAM 워터마크를 기록해, 이후 동일 조건에서는 실패할 full decode + OOM 정리 비용을 생략하고 ComfyUI 기본 tiled decode로 직행합니다. 가용 VRAM이 `+64 MiB` 이상 회복되면 full decode를 자동 재시도합니다.
 3. **MOSS-Image CFG `B=2` `proj["o"]` 잔차 융합 (`moss_patch.py`)**:
-   - `timestep`이 배치 공통이고 `time_embedding`/`shared_block_modulation`이 미변조일 때 `B=2` CFG에서도 `proj["o"]` epilogue 잔차 융합을 적용합니다.
+   - `timestep`이 배치 공통이고 `time_embedding`/`shared_block_modulation`이 미변조이고 `malloc_graph` 기록 중이 아닐 때 `B=2` CFG에서도 `proj["o"]` epilogue 잔차 융합을 적용합니다.
 4. **Anima 정지 이미지(`T=1`) `VideoRopePosition3DEmb` RoPE 표 캐시 (`anima_patch.py`, `RTX3050_OPT_ANIMA_CACHE_ROPE=1`)**:
    - `T=1`, 기본 `VideoRopePosition3DEmb` 조건에서 `(H, W, device, ntk_factors, dims)` 키로 RoPE 표를 캐싱(최대 4개 / 8 MiB, 오프로드 시 자동 해제)해 매 스텝 `arange`/`outer`/`sin`/`cos` 재계산을 제거합니다.
 5. **서브블록 비동기 Prefetch 실기 검증 및 미채택 근거**:
    - `CombinedLinear` 없이 Krea 2(`block`/`2stage`/`3stage`) 및 Anima 2.9B(`block`/`skip_kv`)에 서브블록 `model_prefetch`를 실측한 결과, Krea 2 Raw INT8은 `none 10.040 s/it` 대비 `10.068~10.096 s/it`(`+28~56 ms` 미세 역행), Anima 2.9B INT8은 `none 2.313 s/it` 대비 `2.305~2.307 s/it`(오차 범위 `~0.2%`)로 실익이 없음을 확인해 복잡도·회귀 방지를 위해 미채택(기존 기본 경로 유지)으로 확정했습니다.
+
+---
+
+## 11. `rtx3050_opt/snapref_moss_patch.py` — 레이어별 CPU K/V 오프로드
+
+### 인터셉트 지점
+
+- `sys.modules`에서 로드된 SnapRef Moss 런타임을 탐색합니다. 나중에 로드되면 `ModelPatcher.add_wrapper_with_key`의 `key="snapref_moss"` 등록 시 패치를 설치해 바인딩된 `Reader.wrapper`를 교체합니다.
+
+### 원인 & 이렇게 구현한 이유
+
+1. **인코딩 K/V 스트리밍** — 단일 레이어 GPU scratch(약 `24 MiB`)를 참조별로 재사용하고, 미리 할당한 CPU K/V의 최종 슬라이스에 레이어별로 기록합니다. 토큰 선택은 CPU에서 수행합니다. 약 `997 MiB`의 GPU K/V 할당과 CPU `torch.cat`의 2배 RAM 피크를 제거합니다.
+2. **LoRA 수명 분리** — 인코딩 직후 read LoRA bank(약 `283.5 MiB`)를 해제하고 샘플링 중에는 draw LoRA bank(약 `63 MiB`)만 GPU에 유지합니다.
+3. **호출별 RoPE·bias** — 호출 전용 `CallCache`에 연산 장치의 RoPE `(cos, sin)`을 보관하고 bias도 호출당 한 번 연산 장치로 옮깁니다. 공유 `f_shift` 갱신에 따른 경쟁과 42개 레이어의 반복 계산·전송을 피합니다. 샘플링에서는 해당 레이어의 K/V만 GPU로 가져옵니다.
+4. **적용 조건** — `RTX3050_OPT_SNAPREF_MOSS`는 기본 활성입니다. `RTX3050_OPT_SNAPREF_MOSS_OFFLOAD_KV`는 VRAM `< 8 GiB`, `--lowvram`, `rtx3050_opt` 프로파일 중 하나라도 해당하면 기본 활성입니다. 인코딩은 지원되는 MOSS CUDA 추론 경로에 적용하며 조건 불충족 시 원본 인코더를 호출합니다.
+
+---
+
+## 12. `rtx3050_opt/snapref_anima_patch.py` — CFG 배치 및 참조 K/V 최적화
+
+### 인터셉트 지점
+
+- `sys.modules` 탐색과 `ModelPatcher.add_wrapper_with_key`의 `key="snapref"` 등록 훅을 통해 `SnapRef`, `SnapRefSimple`, `SnapRefMixSockets`의 로드 순서와 무관하게 적용합니다.
+
+### 원인 & 이렇게 구현한 이유
+
+1. **단일 패스 CFG (`B=2`)** — 지원되는 cond/uncond 배치는 한 번의 모델 호출로 처리합니다. bias가 0인 경우 참조 사용 여부에 따라 어텐션을 분리해 `attn_op`를 호출하므로 `--use-ck-attention` 설정이 유지됩니다. uncond 참조 적용이나 별도 uncond bias 등은 기존 CFG 경로를 사용합니다.
+2. **참조 전용 LoRA 및 훅 수명** — `cross_attn`·`mlp`의 참조 전용 훅은 `_reference_context` 안에서만 등록하고, 컨텍스트 종료 시 훅 제거와 참조 전용 LoRA cast 해제를 수행합니다. v2a/CS에서 `308 MiB`, v2s Style/Mix에서 `462 MiB`의 cast를 해제하고, 스텝당 미사용 훅 `112~224`개를 제거해 `anima_patch`의 Cross-Attn/MLP 빠른 경로를 복원합니다.
+3. **Mix K/V 절감** — 사용하지 않는 초기 Style 블록(`0..9`) K/V를 제거해 이미지당 `308.75 MiB`를 줄입니다. `_weighted_attention`·`_rows_attention`의 빠른 경로는 참조 구간에 텐서 뷰를 사용해 복사를 피합니다.
+4. **예산 기반 오프로드** — 양수로 설정된 `RTX3050_OPT_SNAPREF_ANIMA_KV_OFFLOAD_MIB`를 초과하면 참조 K/V를 CPU에 두고 샘플링에서 필요한 블록만 GPU로 가져옵니다. 기본값은 저VRAM 조건에서 `1100.0`, 그 외에는 `0.0`(비활성)입니다. `RTX3050_OPT_SNAPREF_ANIMA`는 기본 활성이고, `RTX3050_OPT_SNAPREF_ANIMA_BATCH_CFG`는 저VRAM 조건에서 `--deterministic`을 지정하지 않았을 때 기본 활성입니다. 저VRAM 조건은 SnapRef Moss와 동일합니다.
+
+### 회귀 테스트 (`scripts/test_regressions.py`, 21종 → 24종)
+
+| 테스트 | 검증 항목 |
+|---|---|
+| `test_22` | 실제 MOSS 블록의 SnapRef K/V·출력 패리티, scratch 재사용, read/draw LoRA 수명, 호출별 상태 및 지연 설치 |
+| `test_23` | 활성 `malloc_graph` 내 in-place 갱신 및 실제 `comfy_aimdo` 블록에서 `rogues=0` |
+| `test_24` | SnapRef Anima 8개 시나리오의 CFG 패리티, 참조 전용 훅·cast 수명, Mix K/V 트리밍 및 CPU 오프로드 |

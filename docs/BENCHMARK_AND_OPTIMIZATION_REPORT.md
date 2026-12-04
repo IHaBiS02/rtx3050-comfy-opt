@@ -252,3 +252,38 @@
   1. `vanilla_sdpa` 대비 이미지 변화의 주원인은 `--use-ck-attention`의 **INT8 SageAttention 양자화 오차**입니다(`ck_only vs vanilla_sdpa` 자체가 PSNR `17.8~27.7 dB`, Global SSIM `0.903~0.982`).
   2. **SDXL / Anima v1.1 / Anima 2.9B / MOSS-Image 4개 모델 모두에서 `full_opt`가 `ck_only`보다 오히려 `vanilla_sdpa`(비양자화 원본)에 더 가깝습니다!** 특히 Anima v1.1에서는 `ck_only` 대비 `full_opt`가 `PSNR 17.84 → 22.52 dB`, `WinSSIM 0.7523 → 0.8780`, `MAE 14.97 → 8.09/255`로 원본 충실도가 크게 회복됩니다. 이는 본 확장의 **하이브리드 어텐션 분기**가 Cross-Attention(`Lk <= 512`)과 소형 시퀀스 어텐션을 INT8 SageAttention 대신 정밀한 FP16/BF16 FlashAttention-2 SDPA로 라우팅하기 때문입니다.
   3. **Krea 2 Raw** 역시 `full_opt`와 `ck_only`의 원본 대비 차이가 `PSNR 22.99 vs 23.81 dB`, `Global SSIM 0.9715 vs 0.9766`으로 동등한 수준이며 전체 구도·색감·노출 분포(`mean 71.1 vs 71.3`)가 일치합니다.
+
+---
+
+## 9. SnapRef 저VRAM 실측 (RTX 3050 4GB)
+
+가용 VRAM `3.70 GiB`, 시스템 RAM `30.9 GiB` 환경에서 측정했습니다.
+
+### 9.1 SnapRef Moss (`96c759c`)
+
+- **참조 인코딩** — `snapref_moss_v1_pre1.safetensors`, `720×720` 참조 2장(`4,050` 토큰, 42개 레이어). 인코딩 VRAM 피크가 **약 `4.27 GiB` (OOM) → `330.2 MiB`**로 줄었으며, 인코딩 종료 후 기준선으로 복귀했습니다. 레이어별 K/V 스트리밍 피크는 **`93.9 MiB`**였습니다.
+- **ComfyUI 28스텝 생성** — 참조 1장, `isnetis` 배경 제거, 약 `1,062~1,080` 키, K/V 약 `523~532 MB`, `rogues=0`. `malloc_graph` 기록 중에는 `proj["o"]` 잔차 융합을 우회해 in-place 갱신을 유지합니다.
+
+| 모델 | 샘플링 (s/it) | 참조 인코딩 (s) | E2E (s) |
+|---|---:|---:|---:|
+| MOSS-Image INT8 ConvRot | **4.16~4.18** | 2.1~3.9 | 128.9~136.1 |
+| MOSS-Image SFT BF16 (`9.7 GB`, `fast_disk=True`) | 7.07 | 6.9 | — |
+
+### 9.2 SnapRef Anima (`a5a817c`)
+
+`832×1216` 참조, `snapref_v2a.safetensors`, 28스텝 생성 결과입니다.
+
+| 모델 | 샘플링 A/B (s/it) | 최적화 적용 시간 |
+|---|---:|---|
+| Anima base v1.0 BF16 (`3988 MB`) | 약 2.91~2.95 → **2.75~2.81** | E2E `82.6 s` |
+| Anima aesthetic v1.1 INT8 ConvRot (`2526 MB`) | 2.12 (`generic`) → **2.07** (`--feature-flag rtx3050_opt`) | KSampler `57 s`, E2E `61.7 s` |
+
+**Anima base v1.0 BF16 독립 8스텝 A/B**
+
+| 설정 | 샘플링 (s/it) | 피크 VRAM (MiB) |
+|---|---:|---:|
+| stock | 2.962 | — |
+| `rtx3050_opt`, K/V 예산 `1100 MiB` | **2.910** | 1588 |
+| `rtx3050_opt`, K/V 예산 `500 MiB` (CPU 오프로드) | 2.996 | **1025.5** |
+
+`500 MiB` 설정의 피크 VRAM은 `1100 MiB` 설정 대비 약 `563 MiB` 줄었으며 결과는 비트 단위로 일치했습니다.

@@ -29,6 +29,13 @@ python main.py --feature-flag rtx3050_opt
 - `storage_patch.py`: `MAX_PINNED_GB=5.2`, `FAST_DISK_MIN_GB=7.2` 적용.
 - `anima_patch.py` / `sdxl_patch.py`: `ANIMA_GELU_TANH=1`, `SDXL_CUDNN_BENCH=1`, `SDXL_FP16_ACC=1` 활성화 (`--deterministic` 동시 지정 시 비활성).
 
+## SnapRef 런타임 최적화
+
+- **SnapRef Moss**: 레이어별 K/V를 CPU로 오프로드하고 인코딩 직후 read LoRA를 해제합니다. RTX 3050 4GB에서 참조 2장(`720×720`) 인코딩 VRAM 피크가 **약 4.27 GiB (OOM) → 330.2 MiB**로 줄었습니다.
+- **MOSS-Image**: `comfy_aimdo`의 `malloc_graph` 기록 중 `proj["o"]` 잔차 융합을 우회해 in-place 갱신을 유지합니다.
+- **SnapRef Anima (v2a / v2s Style / Mix)**: 지원되는 CFG 배치를 단일 패스로 처리하고, 참조 전용 LoRA cast와 훅을 인코딩에 한정합니다. Mix의 미사용 Style K/V를 제거하고 예산 초과 시 블록별 CPU 오프로드를 적용합니다.
+- 두 SnapRef 패치는 커스텀 노드 로드 순서와 무관하게 설치됩니다. 워크플로우별 실측은 [벤치마크 리포트](docs/BENCHMARK_AND_OPTIMIZATION_REPORT.md#9-snapref-저vram-실측-rtx-3050-4gb)를 참고하세요.
+
 ## 설치 방법
 
 ### 방법 1: ComfyUI-Manager로 설치 (권장)
@@ -68,13 +75,20 @@ ln -s /path/to/rtx3050-comfy-opt /path/to/ComfyUI/custom_nodes/rtx3050-comfy-opt
 | `RTX3050_OPT_MOSS` | `1` / `1` | Runtime | MOSS-Image `TextEmbedder`/`rope` 캐시 + Triton `fused_situ` + `proj["o"]` residual 퓨전 |
 | `RTX3050_OPT_MOSS_CACHE_TE` | `1` / `1` | Runtime | MOSS-Image `TextEmbedder` 비트 일치 정확 캐시 |
 | `RTX3050_OPT_MOSS_CACHE_ROPE` | `1` / `1` | Runtime | MOSS-Image RoPE 주파수 테이블 캐시 |
-| `RTX3050_OPT_MOSS_FUSE_RESIDUAL` | `1` / `1` | Runtime | MOSS-Image 42블록 `proj["o"]` (`K=3072`) GEMM residual 퓨전 |
+| `RTX3050_OPT_MOSS_FUSE_RESIDUAL` | `1` / `1` | Runtime | MOSS-Image 42블록 `proj["o"]` (`K=3072`) GEMM residual 퓨전 (`malloc_graph` 기록 중 우회) |
+| `RTX3050_OPT_SNAPREF_MOSS` | `1` / `1` | Runtime | SnapRef Moss 저VRAM 패치 |
+| `RTX3050_OPT_SNAPREF_MOSS_OFFLOAD_KV` | 저VRAM 시 `1` / `1` | Runtime | CPU K/V 오프로드 + read/draw LoRA 분리 + 호출별 RoPE·bias 캐시 |
+| `RTX3050_OPT_SNAPREF_ANIMA` | `1` / `1` | Runtime | SnapRef Anima v2a / v2s Style / Mix 최적화 |
+| `RTX3050_OPT_SNAPREF_ANIMA_BATCH_CFG` | 저VRAM 시 `1` / `1` | Runtime | 지원되는 CFG 단일 패스 처리 (기본값은 `--deterministic` 시 `0`) |
+| `RTX3050_OPT_SNAPREF_ANIMA_KV_OFFLOAD_MIB` | 저VRAM `1100.0`, 그 외 `0.0` / `1100.0` | Runtime | 참조 K/V CPU 오프로드 임계값(MiB), `0.0`이면 비활성 |
 | `RTX3050_OPT_SDXL` | `1` / `1` | Runtime | SDXL Triton `GEGLU` + 하이브리드 어텐션 + 역순 LRU Cross-Attn KV 캐시 |
 | `RTX3050_OPT_SDXL_FP16_ACC` | `0` (`--fast` 시 `1`) / `1` | Runtime | SDXL `UNetModel.forward` 스코프 한정 `fp16_accumulation` 복원 |
 | `RTX3050_OPT_SDXL_CUDNN_BENCH` | `0` (`--fast` 시 `1`) / `1` | Runtime | SDXL `UNetModel.forward` 스코프 한정 `cudnn.benchmark=True` (동일 해상도 대량 생성 시 유리) |
 | `RTX3050_OPT_VAE` | `1` / `1` | Runtime | 2D VAE OOM 이력 기억 → 반복 고해상도 시 Tiled Decode 직행 |
 | `RTX3050_OPT_TRITON` | `1` / `1` | Runtime | 커스텀 Triton 커널 사용 (커널별 독립 JIT 실패 폴백) |
 | `RTX3050_OPT_COMBINED_LINEAR` | `0` / `0` | Runtime | `CombinedLinear` + 블록 프리페치 (8GB+ VRAM GPU용 실험 옵션) |
+
+SnapRef의 저VRAM 기본값은 VRAM `< 8 GiB`, `--lowvram`, `rtx3050_opt` 프로파일 중 하나라도 해당하면 적용됩니다.
 
 ## 디렉터리 구조
 
@@ -95,10 +109,12 @@ rtx3050-comfy-opt/
 │   ├── anima_patch.py
 │   ├── krea2_patch.py
 │   ├── moss_patch.py
+│   ├── snapref_moss_patch.py
+│   ├── snapref_anima_patch.py
 │   ├── sdxl_patch.py
 │   ├── vae_patch.py
 │   └── nodes.py
-├── scripts/                    # 벤치마크(bench_3way_e2e.py), 품질 비교, 21종 회귀 테스트(test_regressions.py)
+├── scripts/                    # 벤치마크(bench_3way_e2e.py), 품질 비교, 24종 회귀 테스트(test_regressions.py)
 ├── benchmarks/                 # Baseline, A/B 및 최종 3-way E2E 실측 JSON (final_3way_e2e.json)
 └── docs/
     ├── BENCHMARK_AND_OPTIMIZATION_REPORT.md
@@ -113,6 +129,6 @@ rtx3050-comfy-opt/
 # 특정 모델만 선택 실행 예시
 ../ComfyUI/.venv/bin/python scripts/bench_3way_e2e.py --models sdxl_animagine4,anima_29b_int8 --out-dir /tmp/bench_3way
 
-# 21종 회귀 테스트 (GPU 패치 + 공개 안전 기본값 + CLI 반응 + 소스 해시 가드 + 커널별 Triton 폴백)
+# 24종 회귀 테스트 (GPU 패치 + 공개 안전 기본값 + CLI 반응 + 소스 해시 가드 + 커널별 Triton 폴백 + SnapRef Moss/Anima + MOSS malloc_graph)
 ../ComfyUI/.venv/bin/python scripts/test_regressions.py
 ```
