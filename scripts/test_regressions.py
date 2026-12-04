@@ -2053,6 +2053,228 @@ def test_23_moss_malloc_graph_inplace_safety():
         print("[PASS] 23. MOSS real comfy_aimdo block scope completes without rogues")
 
 
+def test_24_snapref_anima_opt_parity_and_vram():
+    import math
+    import weakref
+
+    from comfy.ldm.anima.model import Anima
+    from comfy.patcher_extension import WrappersMP
+    from rtx3050_comfy_opt.rtx3050_opt import snapref_anima_patch
+
+    if not torch.cuda.is_available():
+        print("[SKIP] 24. SnapRef Anima parity and VRAM test requires CUDA")
+        return
+
+    snapref_dir = os.path.join(COMFY_DIR, "custom_nodes", "snapref")
+    if not os.path.isfile(os.path.join(snapref_dir, "__init__.py")):
+        print("[SKIP] 24. SnapRef Anima is not installed")
+        return
+
+    pkg_name = f"_test_snapref_anima_{uuid.uuid4().hex}"
+    spec = importlib.util.spec_from_file_location(
+        pkg_name, os.path.join(snapref_dir, "__init__.py"), submodule_search_locations=[snapref_dir],
+    )
+    sr = importlib.util.module_from_spec(spec)
+    sys.modules[pkg_name] = sr
+    import comfy.model_management as mm
+    release_hooks = {name: getattr(mm, name) for name in ("unload_all_models", "soft_empty_cache")}
+
+    try:
+        assert snapref_anima_patch.install()
+        spec.loader.exec_module(sr)
+        assert not hasattr(sr, "_rtx3050_snapref_anima_patched")
+        original_factory = sr._make_wrapper
+        simple_core = snapref_anima_patch._closure(sr.SnapRefSimple.apply)["core"]
+        mix_factory = snapref_anima_patch._closure(sr._mix_apply)["make_wrappers"]
+
+        device = torch.device("cuda", torch.cuda.current_device())
+        dim, blocks = 256, 4
+
+        class TestAnima(p2.MiniTrainDIT):
+            preprocess_text_embeds = Anima.preprocess_text_embeds
+
+        def make_model():
+            return _init_finite(TestAnima(
+                max_img_h=16, max_img_w=16, max_frames=12, in_channels=16, out_channels=16,
+                patch_spatial=2, patch_temporal=1, concat_padding_mask=False, model_channels=dim,
+                num_blocks=blocks, num_heads=4, mlp_ratio=2.0, crossattn_emb_channels=dim,
+                pos_emb_cls="rope3d", use_adaln_lora=True, adaln_lora_dim=32,
+                operations=comfy.ops.disable_weight_init, device=device, dtype=DTYPE,
+            ).eval())
+
+        def make_adapter(dm, style):
+            def weights(module):
+                return [torch.randn(4, module.in_features, dtype=DTYPE) * 0.03,
+                        torch.randn(module.out_features, 4, dtype=DTYPE) * 0.03, 0.5]
+
+            ad = object.__new__(sr._Adapter)
+            ad.ref_t, ad.modes = 10, ["cs", "char", "style"]
+            ad.mode_embed = torch.randn(3, dim, dtype=DTYPE) * 0.02
+            ad.lora, ad.branches, ad.cache, ad._cast = {}, {}, {}, {}
+            ad.hooked, ad.block_indices = weakref.WeakSet(), set(range(blocks))
+            branch = {}
+            for i in range(blocks):
+                for name in ("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.output_proj",
+                             "cross_attn.q_proj", "cross_attn.output_proj", "mlp.layer1", "mlp.layer2"):
+                    key = f"blocks.{i}.{name}"
+                    module = dm.get_submodule(key)
+                    ad.lora[key] = {"ref": weights(module)}
+                    if name.startswith("self_attn"):
+                        ad.lora[key]["tgt"] = weights(module)
+                    if style:
+                        branch[key] = weights(module)
+            if style:
+                ad.branches["style"] = {"stream": "ref", "modes": ["style"], "modules": branch}
+            return ad
+
+        def clone_adapter(ad):
+            copy = object.__new__(sr._Adapter)
+            copy.__dict__.update(vars(ad), hooked=weakref.WeakSet(), cache={}, _cast={})
+            return copy
+
+        def run(wrapper, dm, opts, on_target=None):
+            calls = []
+
+            def execute(x, ts, ctx, fps, padding_mask, **kwargs):
+                calls.append(x.shape[0])
+                if on_target is not None:
+                    on_target()
+                return dm._forward(x, ts, ctx, fps, padding_mask, **kwargs)
+
+            execute.class_obj = dm
+            output = wrapper(execute, x, ts, ctx, transformer_options=opts.copy())
+            return output, calls
+
+        def register(wrapper):
+            patcher = mp.ModelPatcher(nn.Module(), device, torch.device("cpu"))
+            patcher.add_wrapper_with_key(WrappersMP.DIFFUSION_MODEL, sr.WRAPPER_KEY, wrapper)
+            return patcher.get_wrappers(WrappersMP.DIFFUSION_MODEL, sr.WRAPPER_KEY)[0]
+
+        x = torch.randn(2, 16, 1, 8, 8, device=device, dtype=DTYPE)
+        ts = torch.full((2,), 0.5, device=device)
+        ctx = torch.randn(2, 8, dim, device=device, dtype=DTYPE)
+        refs = [torch.randn(1, 16, 1, 8, size, dtype=DTYPE) for size in (8, 12)]
+        cond = (torch.randn(1, 8, dim, dtype=DTYPE), {})
+        opts = {"cond_or_uncond": [0, 1]}
+        scenarios = [
+            ("Mix", None, True, [1.0, 0.65], None, False, opts, [2]),
+            ("Mix Style only", None, True, [1.0], None, False, opts, [2]),
+            ("v2a/CS", "cs", False, [1.0], None, False, opts, [1, 1]),
+            ("v2s Style", "style", True, [1.0], None, False, opts, [1, 1]),
+            ("Fidelity", "style", True, [1.0], math.log(0.4), False, opts, [2]),
+            ("Weighted references", "cs", False, [1.0, 0.65], None, False, opts, [1, 1]),
+            ("Reference in uncond", "style", True, [1.0], None, True, opts, [2]),
+            ("Reference guidance extra call", "cs", False, [1.0], None, False,
+             {**opts, sr.NO_REF_KEY: True}, [2]),
+        ]
+
+        with (torch.inference_mode(), patch.object(config, "PATCH_SNAPREF_ANIMA", True),
+              patch.object(config, "SNAPREF_ANIMA_BATCH_CFG", True),
+              patch.object(config, "SNAPREF_ANIMA_KV_OFFLOAD_MIB", 0.0),
+              patch.object(config, "ANIMA_GELU_TANH_FUSE", False),
+              patch.object(config, "ANIMA_FUSE_RESIDUAL", False)):
+            cases = []
+            for label, mode, style, strengths, fidelity, in_uncond, options, split_calls in scenarios:
+                base, optimized = make_model(), make_model()
+                optimized.load_state_dict(base.state_dict())
+                stock_ad = make_adapter(base, style)
+                ad = clone_adapter(stock_ad)
+
+                def make(factory_ad):
+                    if mode is None:
+                        modes = ["char", "style"] if len(strengths) == 2 else ["style"]
+                        return mix_factory(factory_ad, refs[:len(modes)], cond, modes, strengths, 0.0)[0]
+                    return original_factory(factory_ad, refs[:len(strengths)], cond, mode, in_uncond,
+                                            weights=strengths, uncond_bias=fidelity)
+
+                reference, calls = run(make(stock_ad), base, options)
+                assert calls == split_calls
+                stock_ad.release()
+                cases.append((label, optimized, ad, make(ad), options, reference, style, mode))
+                del base, stock_ad
+
+            for label, dm, ad, pending, options, expected, style, mode in cases:
+                wrapper = register(pending)
+                assert simple_core._make_wrapper is sr._make_wrapper and sr._make_wrapper is not original_factory
+                assert wrapper is not pending  # The factory ran before the lazy installation.
+                dm_block = dm.blocks[0]
+                scoped = [part for block in dm.blocks for part in (block.cross_attn, block.mlp)]
+                ad.install(dm)
+                assert all(not cache_utils.has_custom_forward(part) for part in scoped)
+                assert len(dm_block.self_attn.q_proj._forward_hooks) == 1
+                with sr._reference_context(dm):
+                    assert all(cache_utils.has_custom_forward(part) for part in scoped)
+                assert all(not cache_utils.has_custom_forward(part) for part in scoped)
+
+                # Seed a real target cast and verify its GPU storage survives reference encoding.
+                target_weight = ad.lora["blocks.0.self_attn.q_proj"]["tgt"]
+                target_cast = ad.cast((0, "tgt"), target_weight, x)
+                encode_seen = []
+
+                def during_ref(module, args):
+                    if sr._STATE["stream"] == "ref":
+                        assert all(cache_utils.has_custom_forward(part) for part in scoped)
+                        encode_seen.extend(ad._cast)
+
+                def after_encode():
+                    assert all(not cache_utils.has_custom_forward(part) for part in scoped)
+                    assert ad._cast[(0, "tgt", device, DTYPE)] is target_cast
+                    assert all(key[1] == "tgt" for key in ad._cast)
+
+                handle = dm.blocks[1].register_forward_pre_hook(during_ref)
+                try:
+                    concat_kv = sr._concat_kv
+
+                    def observe_concat(records):
+                        after_encode()
+                        return concat_kv(records)
+
+                    with patch.object(sr, "_concat_kv", side_effect=observe_concat) as concat:
+                        actual, calls = run(wrapper, dm, options, after_encode)
+                    assert concat.call_count == 1
+                    assert any(key[1] == "ref" and key[-2] == device for key in encode_seen)
+                    if style:
+                        assert any(key[1:3] == ("branch", "style") for key in encode_seen)
+                finally:
+                    handle.remove()
+                assert calls == [2], (label, calls)
+                differences = (actual.float() - expected.float()).abs().flatten(1).amax(1).tolist()
+                exact = [torch.equal(got, ref) for got, ref in zip(actual, expected)]
+                print(f"  {label}: cond/uncond max_diff={differences}, bit_exact={exact}")
+                torch.testing.assert_close(actual, expected, rtol=0.035, atol=0.005, msg=label)
+
+                resident, spans = next(iter(ad.cache.values()))
+                if mode is None:
+                    first = sr._mix_rules.first_block("style", blocks)
+                    totals = [pair[0].shape[1] for pair in resident]
+                    prefix = spans[0][1] if len(spans) > 1 else 0
+                    assert totals == [prefix] * first + [spans[-1][1]] * (blocks - first)
+                payload_bytes = sum(t.numel() * t.element_size() for pair in resident for t in pair)
+                assert all(t.device == device for pair in resident for t in pair)
+                snapshot = [(k.cpu(), v.cpu()) for k, v in resident]
+                del resident
+                with patch.object(config, "SNAPREF_ANIMA_KV_OFFLOAD_MIB", payload_bytes / (2 * 1024**2)):
+                    warm, _ = run(wrapper, dm, options)
+                    torch.testing.assert_close(warm, actual, rtol=0, atol=0)
+                    ad.cache.clear()
+                    cold, _ = run(wrapper, dm, options, after_encode)
+                    torch.testing.assert_close(cold, actual, rtol=0, atol=0)
+                    parked, parked_spans = next(iter(ad.cache.values()))
+                    assert parked_spans == spans
+                    for pair, expected_pair in zip(parked, snapshot):
+                        for tensor, expected_tensor in zip(pair, expected_pair):
+                            assert tensor.device.type == "cpu" and torch.equal(tensor, expected_tensor)
+                ad.release()
+
+    finally:
+        for name, original in release_hooks.items():
+            setattr(mm, name, original)
+        for name in list(sys.modules):
+            if name == pkg_name or name.startswith(pkg_name + "."):
+                sys.modules.pop(name)
+    print("[PASS] 24. SnapRef Anima real-model CFG parity, scoped LoRA hooks, lazy registration and KV offload")
+
+
 if __name__ == "__main__":
     test_1_anima_nonzero_dropout()
     test_2_anima_multiframe_video()
@@ -2077,4 +2299,5 @@ if __name__ == "__main__":
     test_21_cli_fast_disk_and_cpu_signals()
     test_22_snapref_moss_kv_offload_parity_and_lazy_hook()
     test_23_moss_malloc_graph_inplace_safety()
+    test_24_snapref_anima_opt_parity_and_vram()
     print("\nALL AVAILABLE REGRESSION TESTS PASSED!")

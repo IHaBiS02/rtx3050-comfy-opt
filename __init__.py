@@ -67,6 +67,13 @@ def _install_all():
         except Exception as e:
             logger.warning("[rtx3050_comfy_opt] anima_patch failed: %s", e)
 
+    if config.PATCH_SNAPREF_ANIMA:
+        try:
+            from .rtx3050_opt import snapref_anima_patch
+            snapref_anima_patch.install()
+        except Exception as e:
+            logger.warning("[rtx3050_comfy_opt] snapref_anima_patch failed: %s", e)
+
     if config.PATCH_KREA2:
         try:
             from .rtx3050_opt import krea2_patch
